@@ -242,6 +242,10 @@ impl PaymentRequest {
         }
         self.card.validate()?;
         url::Url::parse(&self.callback_url).map_err(|e| Error::Validation(format!("callback_url: {e}")))?;
+        self.validate_basket()
+    }
+
+    fn validate_basket(&self) -> Result<()> {
         if !self.basket.is_empty() {
             let mut total = Amount::ZERO;
             for item in &self.basket {
@@ -270,6 +274,73 @@ impl PaymentRequest {
             self.basket.clone()
         }
     }
+}
+
+/// A payment taken on the provider's own page (iyzico Checkout Form, PayTR
+/// iFrame): the shopper types the card there, so card data never reaches you
+/// and you stay out of most of PCI DSS (SAQ A instead of SAQ D).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct HostedRequest {
+    pub order_id: String,
+    pub amount: Amount,
+    #[serde(default)]
+    pub currency: Currency,
+    /// Highest installment count to offer; `None` or `1` for a single payment only.
+    #[serde(default)]
+    pub max_installment: Option<u8>,
+    pub customer: Customer,
+    #[serde(default)]
+    pub basket: Vec<BasketItem>,
+    /// Where the provider sends the shopper back to.
+    pub callback_url: String,
+    #[serde(default)]
+    pub locale: Locale,
+}
+
+impl HostedRequest {
+    pub fn validate(&self) -> Result<()> {
+        validate_order_id(&self.order_id)?;
+        if self.amount == Amount::ZERO {
+            return Err(Error::Validation("amount must be greater than zero".into()));
+        }
+        if self.max_installment.is_some_and(|n| !(1..=12).contains(&n)) {
+            return Err(Error::Validation("max_installment must be between 1 and 12".into()));
+        }
+        url::Url::parse(&self.callback_url).map_err(|e| Error::Validation(format!("callback_url: {e}")))?;
+        self.as_payment_shape().validate_basket()
+    }
+
+    pub fn basket_or_default(&self) -> Vec<BasketItem> {
+        self.as_payment_shape().basket_or_default()
+    }
+
+    /// Reuses the basket logic of [`PaymentRequest`] without a card.
+    fn as_payment_shape(&self) -> PaymentRequest {
+        PaymentRequest {
+            order_id: self.order_id.clone(),
+            amount: self.amount,
+            currency: self.currency,
+            installment: 1,
+            card: Card::new("", "", 1, 2000, ""),
+            customer: self.customer.clone(),
+            basket: self.basket.clone(),
+            callback_url: self.callback_url.clone(),
+            locale: self.locale,
+        }
+    }
+}
+
+/// Captures a pre-authorized payment (provizyon kapama).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CaptureRequest {
+    pub order_id: String,
+    pub provider_payment_id: Option<String>,
+    /// `None` captures the whole authorized amount; less captures part of it.
+    pub amount: Option<Amount>,
+    #[serde(default)]
+    pub currency: Currency,
+    #[serde(default)]
+    pub ip: Option<String>,
 }
 
 /// Order ids end up in URLs, hashes and bank systems, so keep them boring.
@@ -330,6 +401,8 @@ pub enum NextAction {
     Html { html: String },
     /// Auto-submit this form (bank gates, PayTR).
     Form { form: HtmlForm },
+    /// Send the shopper to this URL (a provider's hosted payment page).
+    Redirect { url: String },
 }
 
 impl NextAction {
@@ -337,6 +410,13 @@ impl NextAction {
         match self {
             NextAction::Html { html } => html.clone(),
             NextAction::Form { form } => form.to_auto_submit_html(),
+            NextAction::Redirect { url } => {
+                let url = html_escape(url);
+                format!(
+                    "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><meta http-equiv=\"refresh\" content=\"0;url={url}\"></head>\
+                     <body><a href=\"{url}\">Ödeme sayfasına git / Continue to payment</a></body></html>"
+                )
+            }
         }
     }
 }
@@ -348,6 +428,22 @@ pub struct ThreeDsSession {
     /// The provider's own id, when it assigns one up front (iyzico `paymentId`).
     pub provider_payment_id: Option<String>,
     pub next_action: NextAction,
+    /// State the provider needs back in [`crate::Gateway::complete_3ds_resumed`]
+    /// (for example card fields a bank wants again at capture). Keep it in
+    /// memory only, never persist or log it, and drop it after completion.
+    #[serde(skip)]
+    pub resume: Option<ResumeState>,
+}
+
+/// Secret provider state carried from `start_3ds` to completion. Wiped on drop,
+/// never printed or serialized.
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
+pub struct ResumeState(pub String);
+
+impl std::fmt::Debug for ResumeState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ResumeState(<redacted>)")
+    }
 }
 
 /// Fields the provider POSTed back (to `callback_url` or a notification URL).
@@ -386,6 +482,8 @@ impl<K: Into<String>, V: Into<String>> FromIterator<(K, V)> for Callback {
 pub enum PaymentStatus {
     /// Money was taken.
     Approved,
+    /// Pre-authorized: the amount is held on the card until you capture or void it.
+    Authorized,
     /// The bank or provider said no.
     Declined,
     /// Started but not finished (e.g. waiting for 3D Secure).

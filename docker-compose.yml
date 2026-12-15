@@ -1,0 +1,22 @@
+# tahsilat-server with a persistent database.
+#   cp examples/tahsilat.example.toml tahsilat.toml   # fill in, keep secrets in .env
+#   docker compose up -d
+services:
+  tahsilat:
+    build: .
+    # image: ghcr.io/yusufsizmaz/tahsilat:latest   # once published
+    command: ["--config", "/etc/tahsilat/tahsilat.toml"]
+    ports:
+      - "8080:8080"
+    env_file: .env
+    environment:
+      TAHSILAT_DATABASE: /var/lib/tahsilat/tahsilat.db
+      TAHSILAT_LOG_FORMAT: json
+    volumes:
+      - ./tahsilat.toml:/etc/tahsilat/tahsilat.toml:ro
+      - tahsilat-data:/var/lib/tahsilat
+    restart: unless-stopped
+    # Run a single replica: order locks and the 3D Secure hand-off pages live in memory.
+
+volumes:
+  tahsilat-data:

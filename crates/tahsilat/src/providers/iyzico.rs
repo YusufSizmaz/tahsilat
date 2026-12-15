@@ -151,6 +151,20 @@ fn decline_of(v: &Value) -> Decline {
     Decline { code: str_field(v, "errorCode"), message: str_field(v, "errorMessage") }
 }
 
+/// The state of a signed payment result: `paymentStatus`, then `fraudStatus`
+/// (ship only on 1; 0 means iyzico is still reviewing), then `phase`.
+/// Anything not explicitly final stays pending.
+fn settled_status(v: &Value) -> PaymentStatus {
+    match (v.get("paymentStatus").and_then(Value::as_str), str_field(v, "fraudStatus").as_deref()) {
+        (Some("FAILURE"), _) | (Some("SUCCESS"), Some("-1")) => PaymentStatus::Declined,
+        (Some("SUCCESS"), Some("1") | None) if v.get("phase").and_then(Value::as_str) == Some("PRE_AUTH") => {
+            PaymentStatus::Authorized
+        }
+        (Some("SUCCESS"), Some("1") | None) => PaymentStatus::Approved,
+        _ => PaymentStatus::Pending,
+    }
+}
+
 /// Errors that mean *our request* was wrong rather than the card being declined.
 fn ensure_success(v: &Value) -> Result<()> {
     if is_success(v) {
@@ -282,19 +296,114 @@ struct InstallmentBody<'a> {
     price: String,
 }
 
+/// Checkout Form initialize, in `iyzipay-node` `CreateCheckoutFormInitializeRequest` order.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CheckoutFormBody<'a> {
+    locale: &'a str,
+    conversation_id: &'a str,
+    price: String,
+    basket_id: &'a str,
+    payment_group: &'a str,
+    buyer: BuyerBody<'a>,
+    shipping_address: AddressBody<'a>,
+    billing_address: AddressBody<'a>,
+    basket_items: Vec<BasketItemBody>,
+    callback_url: &'a str,
+    currency: &'a str,
+    paid_price: String,
+    enabled_installments: Vec<u8>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RetrieveBody<'a> {
+    locale: &'a str,
+    conversation_id: &'a str,
+    token: &'a str,
+}
+
+/// `iyzipay-node` `CreatePaymentPostAuthRequest` order.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PostAuthBody<'a> {
+    locale: &'a str,
+    conversation_id: &'a str,
+    payment_id: &'a str,
+    ip: &'a str,
+    paid_price: String,
+    currency: &'a str,
+}
+
 const DEFAULT_IP: &str = "127.0.0.1";
+
+fn address<'a>(a: &'a Address, c: &Customer) -> AddressBody<'a> {
+    AddressBody {
+        address: &a.line,
+        zip_code: a.zip_code.as_deref(),
+        contact_name: a.contact_name.clone().unwrap_or_else(|| c.full_name()),
+        city: &a.city,
+        country: &a.country,
+    }
+}
+
+fn buyer(c: &Customer) -> BuyerBody<'_> {
+    BuyerBody {
+        id: &c.id,
+        name: &c.first_name,
+        surname: &c.last_name,
+        identity_number: c.identity_number.as_deref().unwrap_or("11111111111"),
+        email: &c.email,
+        gsm_number: c.phone.as_deref(),
+        registration_address: &c.address.line,
+        city: &c.address.city,
+        country: &c.address.country,
+        zip_code: c.address.zip_code.as_deref(),
+        ip: &c.ip,
+    }
+}
+
+fn basket_items(items: Vec<BasketItem>) -> Vec<BasketItemBody> {
+    items
+        .into_iter()
+        .map(|item| BasketItemBody {
+            price: item.line_total().unwrap_or(item.unit_price).to_compact_string(),
+            id: item.id,
+            name: item.name,
+            category1: item.category,
+            item_type: match item.kind {
+                ItemKind::Physical => "PHYSICAL",
+                ItemKind::Virtual => "VIRTUAL",
+            },
+        })
+        .collect()
+}
+
+/// iyzico offers installments only from this set.
+const INSTALLMENT_STEPS: [u8; 6] = [1, 2, 3, 6, 9, 12];
+
+fn build_checkout_form_body(req: &HostedRequest) -> CheckoutFormBody<'_> {
+    let c = &req.customer;
+    let max = req.max_installment.unwrap_or(1);
+    CheckoutFormBody {
+        locale: req.locale.as_str(),
+        conversation_id: &req.order_id,
+        price: req.amount.to_compact_string(),
+        basket_id: &req.order_id,
+        payment_group: "PRODUCT",
+        buyer: buyer(c),
+        shipping_address: address(&c.address, c),
+        billing_address: address(&c.address, c),
+        basket_items: basket_items(req.basket_or_default()),
+        callback_url: &req.callback_url,
+        currency: req.currency.code(),
+        paid_price: req.amount.to_compact_string(),
+        enabled_installments: INSTALLMENT_STEPS.into_iter().filter(|n| *n <= max).collect(),
+    }
+}
 
 fn build_init_body(req: &PaymentRequest) -> InitBody<'_> {
     let c = &req.customer;
-    fn address<'a>(a: &'a Address, c: &Customer) -> AddressBody<'a> {
-        AddressBody {
-            address: &a.line,
-            zip_code: a.zip_code.as_deref(),
-            contact_name: a.contact_name.clone().unwrap_or_else(|| c.full_name()),
-            city: &a.city,
-            country: &a.country,
-        }
-    }
     InitBody {
         locale: req.locale.as_str(),
         conversation_id: &req.order_id,
@@ -312,35 +421,10 @@ fn build_init_body(req: &PaymentRequest) -> InitBody<'_> {
             cvc: &req.card.cvv,
             register_card: 0,
         },
-        buyer: BuyerBody {
-            id: &c.id,
-            name: &c.first_name,
-            surname: &c.last_name,
-            identity_number: c.identity_number.as_deref().unwrap_or("11111111111"),
-            email: &c.email,
-            gsm_number: c.phone.as_deref(),
-            registration_address: &c.address.line,
-            city: &c.address.city,
-            country: &c.address.country,
-            zip_code: c.address.zip_code.as_deref(),
-            ip: &c.ip,
-        },
+        buyer: buyer(c),
         shipping_address: address(&c.address, c),
         billing_address: address(&c.address, c),
-        basket_items: req
-            .basket_or_default()
-            .into_iter()
-            .map(|item| BasketItemBody {
-                price: item.line_total().unwrap_or(item.unit_price).to_compact_string(),
-                id: item.id,
-                name: item.name,
-                category1: item.category,
-                item_type: match item.kind {
-                    ItemKind::Physical => "PHYSICAL",
-                    ItemKind::Virtual => "VIRTUAL",
-                },
-            })
-            .collect(),
+        basket_items: basket_items(req.basket_or_default()),
         currency: req.currency.code(),
         callback_url: &req.callback_url,
     }
@@ -364,15 +448,11 @@ fn payment_from(v: &Value, fallback_order_id: &str) -> Payment {
     }
 }
 
-#[async_trait]
-impl Gateway for Iyzico {
-    fn kind(&self) -> ProviderKind {
-        ProviderKind::Iyzico
-    }
-
-    async fn start_3ds(&self, req: &PaymentRequest) -> Result<ThreeDsSession> {
+impl Iyzico {
+    async fn initialize_3ds(&self, req: &PaymentRequest, preauth: bool) -> Result<ThreeDsSession> {
         req.validate()?;
-        let v = self.post("/payment/3dsecure/initialize", &build_init_body(req)).await?;
+        let path = if preauth { "/payment/3dsecure/initialize/preauth" } else { "/payment/3dsecure/initialize" };
+        let v = self.post(path, &build_init_body(req)).await?;
         ensure_success(&v)?;
         self.verify(&v, &["paymentId", "conversationId"])?;
         let html = str_field(&v, "threeDSHtmlContent")
@@ -383,17 +463,88 @@ impl Gateway for Iyzico {
             order_id: req.order_id.clone(),
             provider_payment_id: str_field(&v, "paymentId"),
             next_action: NextAction::Html { html },
+            resume: preauth.then(|| ResumeState("preauth".into())),
         })
     }
 
-    fn callback_claims(&self, cb: &Callback) -> CallbackClaims {
-        CallbackClaims {
-            order_id: cb.get("conversationId").map(Into::into),
-            provider_payment_id: cb.get("paymentId").map(Into::into),
+    /// Checks the signature iyzico puts on the 3D Secure callback, when there is one.
+    fn verify_callback(&self, cb: &Callback) -> Result<()> {
+        let Some(signature) = cb.get("signature").filter(|s| !s.is_empty()) else {
+            // UNVERIFIED: whether every account gets a signed callback; older
+            // integrations don't. The server binds paymentId to the order anyway.
+            return Ok(());
+        };
+        let fields = ["conversationData", "conversationId", "mdStatus", "paymentId", "status"];
+        let data: Vec<&str> = fields.iter().map(|f| cb.get(f).unwrap_or_default()).collect();
+        if ct_eq(&hmac_sha256_hex(&self.config.secret_key, &data.join(":")), signature) {
+            Ok(())
+        } else {
+            Err(Error::InvalidSignature("iyzico callback signature"))
         }
     }
 
-    async fn complete_3ds(&self, cb: &Callback) -> Result<Payment> {
+    /// Checkout Form result: the callback only posts `token`, so ask iyzico.
+    async fn retrieve_checkout_form(&self, token: &str, order_id: Option<&str>) -> Result<Payment> {
+        let body = RetrieveBody { locale: "tr", conversation_id: order_id.unwrap_or_default(), token };
+        let v = self.post("/payment/iyzipos/checkoutform/auth/ecom/detail", &body).await?;
+        let fallback = order_id.unwrap_or_default();
+        if !is_success(&v) {
+            // Not a signed result: the token may simply not be paid yet (the
+            // shopper, who knows it, can post it early). Leave the order pending.
+            let d = decline_of(&v);
+            return Err(Error::provider(
+                d.code.unwrap_or_else(|| "checkout_form".into()),
+                d.message.unwrap_or_else(|| "iyzico has no result for this checkout yet".into()),
+            ));
+        }
+        self.verify(
+            &v,
+            &["paymentStatus", "paymentId", "currency", "basketId", "conversationId", "paidPrice", "price", "token"],
+        )?;
+        if str_field(&v, "token").as_deref() != Some(token) {
+            return Err(Error::InvalidSignature("iyzico returned another token's payment"));
+        }
+        if let Some(expected) = order_id {
+            if str_field(&v, "conversationId").as_deref() != Some(expected) {
+                return Err(Error::InvalidSignature("iyzico payment belongs to another order"));
+            }
+        }
+        let mut p = payment_from(&v, fallback);
+        p.status = settled_status(&v);
+        if p.status != PaymentStatus::Declined {
+            p.decline = None;
+        } else if p.decline.is_none() {
+            p.decline = Some(decline_of(&v));
+        }
+        Ok(p)
+    }
+
+    async fn complete(&self, cb: &Callback, resume: Option<&ResumeState>) -> Result<Payment> {
+        // A Checkout Form order completes only through its own token, whatever
+        // else the (unauthenticated) callback carries.
+        if let Some(rest) = resume.and_then(|r| r.0.strip_prefix("cf;")) {
+            let (order_id, expected) = rest.split_once(';').unwrap_or((rest, ""));
+            let token = cb.get("token").ok_or(Error::InvalidSignature("Checkout Form callback has no token"))?;
+            if expected.is_empty() || !ct_eq(expected, token) {
+                return Err(Error::InvalidSignature("iyzico token does not belong to this order"));
+            }
+            return self.retrieve_checkout_form(token, Some(order_id)).await;
+        }
+        if let Some(token) = cb.get("token").filter(|_| cb.get("paymentId").is_none()) {
+            return self.retrieve_checkout_form(token, None).await;
+        }
+        let preauth = resume.is_some_and(|r| r.0 == "preauth");
+        let mut payment = self.complete_3d(cb).await?;
+        let pre_auth_phase = payment.raw.get("phase").and_then(Value::as_str) == Some("PRE_AUTH");
+        if payment.status == PaymentStatus::Approved && (preauth || pre_auth_phase) {
+            payment.status = PaymentStatus::Authorized;
+        }
+        Ok(payment)
+    }
+
+    /// The card 3D Secure callback: check it, then let iyzico take the money.
+    async fn complete_3d(&self, cb: &Callback) -> Result<Payment> {
+        self.verify_callback(cb)?;
         let payment_id = cb.require("paymentId")?;
         let order_id = cb.get("conversationId").unwrap_or_default();
         let md_status = cb.get("mdStatus").unwrap_or_default();
@@ -429,6 +580,82 @@ impl Gateway for Iyzico {
             self.verify(&v, &["paymentId", "currency", "basketId", "conversationId", "paidPrice", "price"])?;
         }
         Ok(payment_from(&v, order_id))
+    }
+}
+
+#[async_trait]
+impl Gateway for Iyzico {
+    fn kind(&self) -> ProviderKind {
+        ProviderKind::Iyzico
+    }
+
+    async fn start_3ds(&self, req: &PaymentRequest) -> Result<ThreeDsSession> {
+        self.initialize_3ds(req, false).await
+    }
+
+    async fn start_3ds_preauth(&self, req: &PaymentRequest) -> Result<ThreeDsSession> {
+        self.initialize_3ds(req, true).await
+    }
+
+    async fn start_hosted(&self, req: &HostedRequest) -> Result<ThreeDsSession> {
+        req.validate()?;
+        let v = self.post("/payment/iyzipos/checkoutform/initialize/auth/ecom", &build_checkout_form_body(req)).await?;
+        ensure_success(&v)?;
+        self.verify(&v, &["conversationId", "token"])?;
+        let token = str_field(&v, "token").ok_or_else(|| Error::Protocol("iyzico response has no token".into()))?;
+        let next_action = match str_field(&v, "paymentPageUrl") {
+            Some(url) if url.starts_with("https://") => NextAction::Redirect { url },
+            _ => return Err(Error::Protocol("iyzico response has no https paymentPageUrl".into())),
+        };
+        Ok(ThreeDsSession {
+            order_id: req.order_id.clone(),
+            provider_payment_id: None,
+            next_action,
+            // The callback carries only the token; this ties it to the order.
+            resume: Some(ResumeState(format!("cf;{};{token}", req.order_id))),
+        })
+    }
+
+    async fn capture(&self, req: &CaptureRequest) -> Result<OperationResult> {
+        let payment_id = req
+            .provider_payment_id
+            .as_deref()
+            .ok_or_else(|| Error::Validation("iyzico captures need provider_payment_id".into()))?;
+        let amount = req.amount.ok_or_else(|| Error::Validation("iyzico captures need the amount".into()))?;
+        let body = PostAuthBody {
+            locale: "tr",
+            conversation_id: &req.order_id,
+            payment_id,
+            ip: req.ip.as_deref().unwrap_or(DEFAULT_IP),
+            paid_price: amount.to_compact_string(),
+            currency: req.currency.code(),
+        };
+        let v = self.post("/payment/postauth", &body).await?;
+        if is_success(&v) {
+            self.verify(&v, &["paymentId", "currency", "basketId", "conversationId", "paidPrice", "price"])?;
+        }
+        Ok(OperationResult {
+            success: is_success(&v),
+            order_id: req.order_id.clone(),
+            reference: str_field(&v, "paymentId"),
+            decline: (!is_success(&v)).then(|| decline_of(&v)),
+            raw: v,
+        })
+    }
+
+    fn callback_claims(&self, cb: &Callback) -> CallbackClaims {
+        CallbackClaims {
+            order_id: cb.get("conversationId").map(Into::into),
+            provider_payment_id: cb.get("paymentId").map(Into::into),
+        }
+    }
+
+    async fn complete_3ds(&self, cb: &Callback) -> Result<Payment> {
+        self.complete(cb, None).await
+    }
+
+    async fn complete_3ds_resumed(&self, cb: &Callback, resume: Option<&ResumeState>) -> Result<Payment> {
+        self.complete(cb, resume).await
     }
 
     async fn refund(&self, req: &RefundRequest) -> Result<OperationResult> {
@@ -486,12 +713,9 @@ impl Gateway for Iyzico {
         ensure_success(&v)?;
         self.verify(&v, &["paymentId", "currency", "basketId", "conversationId", "paidPrice", "price"])?;
         let mut payment = payment_from(&v, &req.order_id);
-        if let Some(s) = v.get("paymentStatus").and_then(Value::as_str) {
-            payment.status = match s {
-                "SUCCESS" => PaymentStatus::Approved,
-                "FAILURE" => PaymentStatus::Declined,
-                _ => PaymentStatus::Pending,
-            };
+        payment.status = settled_status(&v);
+        if payment.status != PaymentStatus::Declined {
+            payment.decline = None;
         }
         Ok(payment)
     }

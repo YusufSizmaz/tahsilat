@@ -13,7 +13,7 @@
 use async_trait::async_trait;
 use serde_json::Value;
 
-use crate::crypto::{ct_eq, hmac_sha256_b64, random_alphanumeric};
+use crate::crypto::{b64, ct_eq, hmac_sha256_b64, random_alphanumeric};
 use crate::error::{Error, Result};
 use crate::gateway::{CallbackClaims, Completion, Gateway, ProviderKind};
 use crate::money::{Amount, Currency};
@@ -111,6 +111,93 @@ impl Paytr {
         non_3d: &str,
     ) -> String {
         self.token(&format!("{}{user_ip}{merchant_oid}{email}{payment_amount}{payment_type}{installment_count}{currency}{test_mode}{non_3d}", self.config.merchant_id))
+    }
+
+    /// iFrame API `get-token`: `merchant_id + user_ip + merchant_oid + email
+    /// + payment_amount + user_basket + no_installment + max_installment
+    /// + currency + test_mode + salt`. `payment_amount` is in kuruş and
+    /// `user_basket` is the base64 string exactly as posted.
+    #[allow(clippy::too_many_arguments)]
+    pub fn iframe_token(
+        &self,
+        user_ip: &str,
+        merchant_oid: &str,
+        email: &str,
+        payment_amount: &str,
+        user_basket: &str,
+        no_installment: &str,
+        max_installment: &str,
+        currency: &str,
+        test_mode: &str,
+    ) -> String {
+        self.token(&format!(
+            "{}{user_ip}{merchant_oid}{email}{payment_amount}{user_basket}{no_installment}{max_installment}{currency}{test_mode}",
+            self.config.merchant_id
+        ))
+    }
+
+    /// The `POST /odeme/api/get-token` fields for a hosted (iFrame) payment.
+    pub fn iframe_fields(&self, req: &HostedRequest) -> Result<Vec<(&'static str, String)>> {
+        req.validate()?;
+        if !req.order_id.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return Err(Error::Validation("PayTR order ids (merchant_oid) must be alphanumeric only".into()));
+        }
+        let c = &req.customer;
+        let payment_amount = req.amount.minor().to_string();
+        let basket: Vec<(String, String, u32)> = req
+            .basket_or_default()
+            .into_iter()
+            .map(|i| (i.name, i.unit_price.to_decimal_string(), i.quantity))
+            .collect();
+        let user_basket = b64(serde_json::to_string(&basket).expect("basket serializes").as_bytes());
+        let (no_installment, max_installment) = match req.max_installment {
+            None | Some(0 | 1) => ("1", "0".to_string()),
+            Some(n) => ("0", n.to_string()),
+        };
+        let currency = paytr_currency(req.currency);
+        let test_mode = if self.config.test_mode { "1" } else { "0" };
+        let token = self.iframe_token(
+            &c.ip,
+            &req.order_id,
+            &c.email,
+            &payment_amount,
+            &user_basket,
+            no_installment,
+            &max_installment,
+            currency,
+            test_mode,
+        );
+        Ok(vec![
+            ("merchant_id", self.config.merchant_id.clone()),
+            ("user_ip", c.ip.clone()),
+            ("merchant_oid", req.order_id.clone()),
+            ("email", c.email.clone()),
+            ("payment_amount", payment_amount),
+            ("paytr_token", token),
+            ("user_basket", user_basket),
+            ("debug_on", if self.config.debug { "1" } else { "0" }.into()),
+            ("no_installment", no_installment.into()),
+            ("max_installment", max_installment),
+            ("user_name", c.full_name()),
+            ("user_address", format!("{} {}", c.address.line, c.address.city)),
+            ("user_phone", c.phone.clone().unwrap_or_else(|| "05000000000".into())),
+            ("merchant_ok_url", with_query(&req.callback_url, "result", "ok")),
+            ("merchant_fail_url", with_query(&req.callback_url, "result", "fail")),
+            ("timeout_limit", "30".into()),
+            ("currency", currency.into()),
+            ("test_mode", test_mode.into()),
+            ("lang", req.locale.as_str().into()),
+        ])
+    }
+
+    /// The page that embeds PayTR's payment iframe.
+    pub fn iframe_page(&self, iframe_token: &str) -> String {
+        let src = html_escape(&format!("{}/odeme/guvenli/{iframe_token}", self.base()));
+        let resizer = html_escape(&format!("{}/js/iframeResizer.min.js", self.base()));
+        format!(
+            r#"<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>PayTR</title></head>
+<body style="margin:0"><script src="{resizer}"></script><iframe src="{src}" id="paytriframe" frameborder="0" scrolling="no" style="width:100%;min-height:600px"></iframe><script>if(window.iFrameResize)iFrameResize({{}},'#paytriframe');</script></body></html>"#
+        )
     }
 
     /// `base64(HMAC(key, merchant_oid + salt + status + total_amount))`
@@ -273,12 +360,32 @@ impl Gateway for Paytr {
         CallbackClaims { order_id: cb.get("merchant_oid").map(Into::into), provider_payment_id: None }
     }
 
+    async fn start_hosted(&self, req: &HostedRequest) -> Result<ThreeDsSession> {
+        let fields = self.iframe_fields(req)?;
+        let form: Vec<(&str, &str)> = fields.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let v = self.post_form("/odeme/api/get-token", &form).await?;
+        if !is_success(&v) {
+            return Err(Error::provider("get-token", s(&v, "reason").unwrap_or_default()));
+        }
+        let token = s(&v, "token").ok_or_else(|| Error::Protocol("PayTR get-token returned no token".into()))?;
+        if !token.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return Err(Error::Protocol("PayTR returned an unexpected iframe token".into()));
+        }
+        Ok(ThreeDsSession {
+            order_id: req.order_id.clone(),
+            provider_payment_id: None,
+            next_action: NextAction::Html { html: self.iframe_page(&token) },
+            resume: None,
+        })
+    }
+
     async fn start_3ds(&self, req: &PaymentRequest) -> Result<ThreeDsSession> {
         let form = self.direct_form(req)?;
         Ok(ThreeDsSession {
             order_id: req.order_id.clone(),
             provider_payment_id: None,
             next_action: NextAction::Form { form },
+            resume: None,
         })
     }
 

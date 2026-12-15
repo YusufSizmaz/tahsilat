@@ -16,15 +16,21 @@ use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, Request as WireRequest, ResponseTemplate};
 
 const KEY: &str = "sk_test_0123456789abcdef";
-const WEBHOOK_SECRET: &str = "whsec_test";
+const WEBHOOK_SECRET: &str = "whsec_test_0123456789";
 
 fn app(webhook_url: Option<&str>) -> Router {
+    app_with_db(webhook_url, None)
+}
+
+fn app_with_db(webhook_url: Option<&str>, database: Option<&str>) -> Router {
     let webhook =
         webhook_url.map(|u| format!("[webhook]\nurl = \"{u}\"\nsecret = \"{WEBHOOK_SECRET}\"\n")).unwrap_or_default();
+    let database = database.map(|d| format!("database = \"{d}\"\n")).unwrap_or_default();
     let config = Config::from_toml(&format!(
         r#"
         public_url = "https://pay.example.com"
         api_keys = ["{KEY}"]
+        {database}
         {webhook}
         [providers.mock]
         type = "mock"
@@ -36,6 +42,8 @@ fn app(webhook_url: Option<&str>) -> Router {
         merchant_key = "testkey1234567890"
         merchant_salt = "testsalt12345"
         test_mode = true
+        # Never the real PayTR: a closed local port, so provider calls fail fast.
+        base_url = "http://127.0.0.1:9"
         "#
     ))
     .unwrap();
@@ -373,4 +381,290 @@ async fn futures_join_all<F: std::future::Future>(futures: impl Iterator<Item = 
     })
     .await;
     out
+}
+
+async fn approve(app: &Router, order_id: &str) {
+    let page = open_bank_page(app, order_id, "4111111111111111").await;
+    let (_, form) = bank_form(&page, "approved");
+    let (status, _, _) = call(app, Method::POST, &format!("/v1/callback/mock/{order_id}"), None, Some(form)).await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+}
+
+#[tokio::test]
+async fn payments_survive_a_restart() {
+    let dir = std::env::temp_dir().join(format!("tahsilat-api-{}", tahsilat::crypto::random_alphanumeric(8)));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("t.db");
+    let db = db.to_str().unwrap();
+    approve(&app_with_db(None, Some(db)), "ORD-P").await;
+
+    let restarted = app_with_db(None, Some(db));
+    assert_eq!(status_of(&restarted, "ORD-P").await, "approved");
+    let (status, _, body) = call(&restarted, Method::POST, "/v1/payments/ORD-P/refund", None, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, _, body) =
+        call(&restarted, Method::POST, "/v1/payments", Some(payment_body("mock", "ORD-P", "4111111111111111")), None)
+            .await;
+    assert_eq!(status, StatusCode::CONFLICT, "order ids stay taken after a restart: {body}");
+    let err: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(err["error"]["code"], "duplicate_order");
+    assert_eq!(err["payment"]["status"], "refunded", "the 409 carries the existing payment");
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[tokio::test]
+async fn list_payments_newest_first_with_paging() {
+    let app = app(None);
+    for id in ["L1", "L2", "L3"] {
+        open_bank_page(&app, id, "4111111111111111").await;
+    }
+    approve(&app, "L4").await;
+    let (status, _, body) = call(&app, Method::GET, "/v1/payments?status=pending&limit=2", None, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let page: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(page["payments"].as_array().unwrap().len(), 2);
+    assert!(page["payments"].as_array().unwrap().iter().all(|p| p["status"] == "pending"));
+    let cursor = page["next_cursor"].as_str().unwrap();
+    let (_, _, body) =
+        call(&app, Method::GET, &format!("/v1/payments?status=pending&limit=2&cursor={cursor}"), None, None).await;
+    let rest: Value = serde_json::from_str(&body).unwrap();
+    let mut seen: Vec<&str> =
+        page["payments"].as_array().unwrap().iter().map(|p| p["order_id"].as_str().unwrap()).collect();
+    seen.extend(rest["payments"].as_array().unwrap().iter().map(|p| p["order_id"].as_str().unwrap()));
+    seen.sort();
+    assert_eq!(seen, ["L1", "L2", "L3"], "created in the same second, none skipped or repeated");
+    let (status, _, _) = call(&app, Method::GET, "/v1/payments?cursor=nonsense", None, None).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    let (_, _, body) = call(&app, Method::GET, "/v1/payments?status=approved", None, None).await;
+    let approved: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(approved["payments"][0]["order_id"], "L4");
+    assert!(approved["next_cursor"].is_null());
+}
+
+#[tokio::test]
+async fn failed_webhooks_are_listed_and_can_be_resent() {
+    let hooks = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/hooks"))
+        .respond_with(ResponseTemplate::new(500))
+        .up_to_n_times(1)
+        .mount(&hooks)
+        .await;
+    Mock::given(method("POST")).and(path("/hooks")).respond_with(ResponseTemplate::new(200)).mount(&hooks).await;
+    let app = app(Some(&format!("{}/hooks", hooks.uri())));
+    approve(&app, "ORD-W").await;
+
+    let mut events = Value::Null;
+    for _ in 0..60 {
+        let (_, _, body) = call(&app, Method::GET, "/v1/payments/ORD-W/events", None, None).await;
+        events = serde_json::from_str(&body).unwrap();
+        if events["events"][0]["attempts"].as_u64() >= Some(1) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let event = &events["events"][0];
+    assert_eq!(event["type"], "payment.approved");
+    assert_eq!(event["state"], "pending", "a 500 schedules a retry: {events}");
+    assert_eq!(event["last_error"], "HTTP 500 Internal Server Error");
+
+    // Don't wait for the backoff: resend now.
+    let id = event["id"].as_str().unwrap().to_string();
+    let (status, _, body) = call(&app, Method::POST, &format!("/v1/events/{id}/resend"), None, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    for _ in 0..60 {
+        let (_, _, body) = call(&app, Method::GET, "/v1/payments/ORD-W/events", None, None).await;
+        events = serde_json::from_str(&body).unwrap();
+        if events["events"][0]["state"] == "delivered" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(events["events"][0]["state"], "delivered");
+    let (status, _, _) = call(&app, Method::POST, "/v1/events/evt_nope/resend", None, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn errors_are_json_and_requests_carry_an_id() {
+    let app = app(None);
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/payments")
+        .header(header::AUTHORIZATION, format!("Bearer {KEY}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from("{not json"))
+        .unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    assert!(res.headers().get("x-request-id").unwrap().to_str().unwrap().starts_with("req_"));
+    let body: Value = serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(body["error"]["code"], "invalid_request");
+
+    // An amount as a JSON number is refused with the same error shape.
+    let mut payment = payment_body("mock", "ORD-J", "4111111111111111");
+    payment["amount"] = json!(149.9);
+    let (status, _, body) = call(&app, Method::POST, "/v1/payments", Some(payment), None).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["error"]["code"], "invalid_request");
+
+    let big = "x".repeat(70 * 1024);
+    let (status, _, _) = call(&app, Method::POST, "/v1/notify/paytr", None, Some(big)).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+
+    let (status, _, body) = call(&app, Method::GET, "/v1/nope", None, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["error"]["code"], "not_found");
+    let (status, _, _) = call(&app, Method::GET, "/readyz", None, None).await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn a_verified_notification_for_an_unknown_order_is_not_acknowledged() {
+    let app = app(None);
+    let paytr = tahsilat::providers::paytr::Paytr::new(tahsilat::providers::paytr::PaytrConfig::new(
+        "123456",
+        "testkey1234567890",
+        "testsalt12345",
+    ));
+    let hash = paytr.callback_hash("GHOST1", "success", "100");
+    let form: String = url::form_urlencoded::Serializer::new(String::new())
+        .extend_pairs([("merchant_oid", "GHOST1"), ("status", "success"), ("total_amount", "100"), ("hash", &hash)])
+        .finish();
+    let (status, _, body) = call(&app, Method::POST, "/v1/notify/paytr", None, Some(form)).await;
+    assert_ne!(body, "OK", "PayTR must keep retrying instead of the payment being lost");
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+}
+
+#[tokio::test]
+async fn cancel_voids_an_approved_payment_once() {
+    let app = app(None);
+    approve(&app, "ORD-V").await;
+    let (status, _, body) = call(&app, Method::POST, "/v1/payments/ORD-V/cancel", None, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["payment"]["status"], "cancelled");
+    let (status, _, _) = call(&app, Method::POST, "/v1/payments/ORD-V/cancel", None, None).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (status, _, _) = call(&app, Method::POST, "/v1/payments/ORD-V/refund", None, None).await;
+    assert_eq!(status, StatusCode::CONFLICT, "a cancelled payment can't be refunded");
+}
+
+/// Creates a payment from `body`, opens its page and posts the bank's `outcome` form.
+async fn pay_with(app: &Router, body: Value, outcome: &str) -> String {
+    let order_id = body["order_id"].as_str().unwrap().to_string();
+    let (status, _, created) = call(app, Method::POST, "/v1/payments", Some(body), None).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let redirect = serde_json::from_str::<Value>(&created).unwrap()["redirect_url"]
+        .as_str()
+        .unwrap()
+        .replace("https://pay.example.com", "");
+    let page = call(app, Method::GET, &redirect, None, None).await.2;
+    let (_, form) = bank_form(&page, outcome);
+    let (status, _, _) = call(app, Method::POST, &format!("/v1/callback/mock/{order_id}"), None, Some(form)).await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    page
+}
+
+#[tokio::test]
+async fn hosted_payment_needs_no_card() {
+    let app = app(None);
+    let mut body = payment_body("mock", "H1", "");
+    body.as_object_mut().unwrap().remove("card");
+    body["max_installment"] = json!(6);
+    let page = pay_with(&app, body, "approved").await;
+    assert!(page.contains("hosted page"), "the provider's page takes the card");
+    assert_eq!(status_of(&app, "H1").await, "approved");
+}
+
+#[tokio::test]
+async fn preauth_is_held_then_captured_for_less_and_refunds_stop_there() {
+    let app = app(None);
+    let mut body = payment_body("mock", "PA1", "4111111111111111");
+    body["preauth"] = json!(true);
+    pay_with(&app, body, "authorized").await;
+    assert_eq!(status_of(&app, "PA1").await, "authorized");
+
+    let (status, _, out) = call(&app, Method::POST, "/v1/payments/PA1/refund", None, None).await;
+    assert_eq!(status, StatusCode::CONFLICT, "nothing to refund before capture: {out}");
+    let (status, _, out) =
+        call(&app, Method::POST, "/v1/payments/PA1/capture", Some(json!({ "amount": "200.00" })), None).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "never above the hold: {out}");
+
+    let (status, _, out) =
+        call(&app, Method::POST, "/v1/payments/PA1/capture", Some(json!({ "amount": "100.00" })), None).await;
+    assert_eq!(status, StatusCode::OK, "{out}");
+    let out: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(out["payment"]["status"], "approved");
+    assert_eq!(out["payment"]["captured_amount"], "100.00");
+
+    let (status, _, out) = call(&app, Method::POST, "/v1/payments/PA1/capture", None, None).await;
+    assert_eq!(status, StatusCode::CONFLICT, "captured once only: {out}");
+    let (status, _, out) =
+        call(&app, Method::POST, "/v1/payments/PA1/refund", Some(json!({ "amount": "100.01" })), None).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "refunds stop at the captured amount: {out}");
+    let (status, _, out) = call(&app, Method::POST, "/v1/payments/PA1/refund", None, None).await;
+    assert_eq!(status, StatusCode::OK, "{out}");
+    assert_eq!(status_of(&app, "PA1").await, "refunded");
+}
+
+#[tokio::test]
+async fn an_authorization_can_be_released() {
+    let app = app(None);
+    let mut body = payment_body("mock", "PA2", "4111111111111111");
+    body["preauth"] = json!(true);
+    pay_with(&app, body, "authorized").await;
+    let (status, _, out) = call(&app, Method::POST, "/v1/payments/PA2/cancel", None, None).await;
+    assert_eq!(status, StatusCode::OK, "{out}");
+    assert_eq!(status_of(&app, "PA2").await, "cancelled");
+}
+
+#[tokio::test]
+async fn preauth_without_a_card_is_refused() {
+    let app = app(None);
+    let mut body = payment_body("mock", "PA3", "");
+    body.as_object_mut().unwrap().remove("card");
+    body["preauth"] = json!(true);
+    let (status, _, out) = call(&app, Method::POST, "/v1/payments", Some(body), None).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{out}");
+    let (status, _, _) =
+        call(&app, Method::POST, "/v1/payments", Some(payment_body("mock", "PA3", "4111111111111111")), None).await;
+    assert_eq!(status, StatusCode::CREATED, "the refused order id is free again");
+}
+
+#[tokio::test]
+async fn a_signed_success_after_a_failed_attempt_wins() {
+    // The PayTR iFrame lets the shopper retry with another card after a failure.
+    let app = app(None);
+    let mut body = payment_body("paytr", "ORD5", "");
+    body.as_object_mut().unwrap().remove("card");
+    let (status, _, out) = call(&app, Method::POST, "/v1/payments", Some(body), None).await;
+    // PayTR points at a closed local port here, so get-token fails; reserve the
+    // order through a card payment instead.
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{out}");
+    let (status, _, _) =
+        call(&app, Method::POST, "/v1/payments", Some(payment_body("paytr", "ORD5", "4355084355084358")), None).await;
+    assert_eq!(status, StatusCode::CREATED, "a failed start frees the order id");
+
+    let paytr = tahsilat::providers::paytr::Paytr::new(tahsilat::providers::paytr::PaytrConfig::new(
+        "123456",
+        "testkey1234567890",
+        "testsalt12345",
+    ));
+    let notify = |status: &str, total: &str| {
+        url::form_urlencoded::Serializer::new(String::new())
+            .extend_pairs([
+                ("merchant_oid", "ORD5"),
+                ("status", status),
+                ("total_amount", total),
+                ("hash", &paytr.callback_hash("ORD5", status, total)),
+            ])
+            .finish()
+    };
+    call(&app, Method::POST, "/v1/notify/paytr", None, Some(notify("failed", "0"))).await;
+    assert_eq!(status_of(&app, "ORD5").await, "declined");
+    call(&app, Method::POST, "/v1/notify/paytr", None, Some(notify("success", "14990"))).await;
+    assert_eq!(status_of(&app, "ORD5").await, "approved");
+    // ...but a late failure never undoes a success.
+    call(&app, Method::POST, "/v1/notify/paytr", None, Some(notify("failed", "0"))).await;
+    assert_eq!(status_of(&app, "ORD5").await, "approved");
 }

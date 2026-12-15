@@ -57,3 +57,18 @@ pub fn sample_request(callback_url: &str) -> PaymentRequest {
         locale: Locale::Tr,
     }
 }
+
+/// The [`sample_request`] order as a hosted-page payment (no card).
+pub fn sample_hosted_request(callback_url: &str) -> crate::HostedRequest {
+    let r = sample_request(callback_url);
+    crate::HostedRequest {
+        order_id: r.order_id,
+        amount: r.amount,
+        currency: r.currency,
+        max_installment: Some(6),
+        customer: r.customer,
+        basket: r.basket,
+        callback_url: r.callback_url,
+        locale: r.locale,
+    }
+}

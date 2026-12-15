@@ -26,6 +26,8 @@ use crate::gateway::{CallbackClaims, Gateway, ProviderKind};
 use crate::money::{Amount, Currency};
 use crate::types::*;
 
+use super::xml::{decode_body, parse_xml, tag, xml_escape};
+
 pub const TEST_GATE_URL: &str = "https://entegrasyon.asseco-see.com.tr/fim/est3Dgate";
 pub const TEST_API_URL: &str = "https://entegrasyon.asseco-see.com.tr/fim/api";
 
@@ -88,12 +90,13 @@ impl Bank {
             "ziraat" | "ziraatbank" => Bank::Ziraat,
             "teb" => Bank::Teb,
             "sekerbank" => Bank::Sekerbank,
-            "finansbank" | "qnb" | "qnbfinansbank" => Bank::Finansbank,
+            "finansbank" => Bank::Finansbank,
             "anadolubank" => Bank::Anadolubank,
             "ing" | "ingbank" => Bank::Ing,
             "alternatif" | "alternatifbank" => Bank::Alternatif,
             "turkiyefinans" => Bank::TurkiyeFinans,
-            "akbanklegacy" | "akbank" => Bank::AkbankLegacy,
+            // Akbank's new merchants are on its own JSON API, not NestPay.
+            "akbanklegacy" => Bank::AkbankLegacy,
             _ => return None,
         })
     }
@@ -321,57 +324,6 @@ fn compare_left(a: &[u8], mut ai: usize, b: &[u8], mut bi: usize) -> (Ordering, 
 
 // ---------------------------------------------------------------- XML API
 
-fn xml_escape(s: &str) -> String {
-    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&apos;")
-}
-
-/// Decodes a CC5Response body: UTF-8 if valid, otherwise ISO-8859-9 (Turkish Latin-5).
-fn decode_body(bytes: &[u8]) -> String {
-    match std::str::from_utf8(bytes) {
-        Ok(s) => s.to_string(),
-        Err(_) => bytes
-            .iter()
-            .map(|&b| match b {
-                0xD0 => 'Ğ',
-                0xDD => 'İ',
-                0xDE => 'Ş',
-                0xF0 => 'ğ',
-                0xFD => 'ı',
-                0xFE => 'ş',
-                other => char::from(other),
-            })
-            .collect(),
-    }
-}
-
-/// Flattens an XML document into `path → text`, e.g. `Extra/TRXDATE`.
-/// The root element is left out of the path.
-fn parse_xml(xml: &str) -> Result<HashMap<String, String>> {
-    use quick_xml::events::Event;
-    let mut reader = quick_xml::Reader::from_str(xml);
-    reader.config_mut().trim_text(true);
-    let mut stack: Vec<String> = Vec::new();
-    let mut out = HashMap::new();
-    loop {
-        match reader.read_event() {
-            Ok(Event::Start(e)) => stack.push(String::from_utf8_lossy(e.name().as_ref()).into_owned()),
-            Ok(Event::End(_)) => {
-                stack.pop();
-            }
-            Ok(Event::Text(t)) => {
-                if stack.len() > 1 {
-                    let text = t.unescape().map_err(|e| Error::Protocol(format!("bad XML text: {e}")))?.into_owned();
-                    out.insert(stack[1..].join("/"), text);
-                }
-            }
-            Ok(Event::Eof) => break,
-            Ok(_) => {}
-            Err(e) => return Err(Error::Protocol(format!("bad XML from bank: {e}"))),
-        }
-    }
-    Ok(out)
-}
-
 #[derive(Debug, Default)]
 struct Cc5Response(HashMap<String, String>);
 
@@ -418,10 +370,15 @@ impl Nestpay {
 
     /// The form the shopper's browser posts to the bank's 3D gate.
     pub fn form(&self, req: &PaymentRequest) -> Result<HtmlForm> {
-        self.form_with_rnd(req, &random_alphanumeric(20))
+        self.form_with_rnd(req, &random_alphanumeric(20), "Auth")
     }
 
-    fn form_with_rnd(&self, req: &PaymentRequest, rnd: &str) -> Result<HtmlForm> {
+    /// The same form with `TranType=PreAuth`: the bank only holds the amount.
+    pub fn preauth_form(&self, req: &PaymentRequest) -> Result<HtmlForm> {
+        self.form_with_rnd(req, &random_alphanumeric(20), "PreAuth")
+    }
+
+    fn form_with_rnd(&self, req: &PaymentRequest, rnd: &str, tran_type: &str) -> Result<HtmlForm> {
         req.validate()?;
         let mut fields: Vec<(String, String)> = [
             ("clientid", self.config.client_id.clone()),
@@ -434,7 +391,7 @@ impl Nestpay {
             ("lang", req.locale.as_str().into()),
             ("currency", req.currency.iso_numeric().into()),
             ("taksit", installment_field(req.installment)),
-            ("TranType", "Auth".into()),
+            ("TranType", tran_type.into()),
             ("hashAlgorithm", "ver3".into()),
             ("pan", req.card.number.clone()),
             ("Ecom_Payment_Card_ExpDate_Month", req.card.month_2()),
@@ -492,10 +449,6 @@ fn installment_field(n: u8) -> String {
     }
 }
 
-fn tag(name: &str, value: &str) -> String {
-    format!("<{name}>{}</{name}>", xml_escape(value))
-}
-
 #[async_trait]
 impl Gateway for Nestpay {
     fn kind(&self) -> ProviderKind {
@@ -514,101 +467,28 @@ impl Gateway for Nestpay {
             order_id: req.order_id.clone(),
             provider_payment_id: None,
             next_action: NextAction::Form { form: self.form(req)? },
+            resume: None,
         })
     }
 
-    async fn complete_3ds(&self, cb: &Callback) -> Result<Payment> {
-        // Every callback, success or failure, carries a HASH over all its fields.
-        self.verify_callback(cb)?;
-        let oid = cb.get("oid").or_else(|| cb.get("ReturnOid")).unwrap_or_default().to_string();
-        let md_status = cb.get("mdStatus").unwrap_or_default();
-        let amount = cb.get("amount").and_then(|a| Amount::parse_rounded(&a.replace(',', ".")).ok());
-        let currency = cb.get("currency").and_then(Currency::from_code);
-        let installment = cb.get("taksit").and_then(|t| t.parse().ok()).or(Some(1));
-        let declined = |code: Option<String>, message: Option<String>| Payment {
-            order_id: oid.clone(),
-            status: PaymentStatus::Declined,
-            amount,
-            currency,
-            installment,
-            provider_payment_id: cb.get("TransId").filter(|s| !s.is_empty()).map(Into::into),
-            auth_code: None,
-            host_reference: None,
-            decline: Some(Decline { code, message }),
-            raw: callback_raw(cb),
-        };
-
-        if !self.md_status_ok(md_status) {
-            let message = cb
-                .get("mdErrorMsg")
-                .or_else(|| cb.get("ErrMsg"))
-                .map(Into::into)
-                .or_else(|| Some(md_status_message(md_status).into()));
-            return Ok(declined(Some(format!("mdStatus={md_status}")), message));
-        }
-
-        match self.config.store_type {
-            StoreType::ThreeDPay => {
-                if cb.get("ProcReturnCode") != Some("00") {
-                    return Ok(declined(cb.get("ProcReturnCode").map(Into::into), cb.get("ErrMsg").map(Into::into)));
-                }
-                Ok(Payment {
-                    order_id: oid.clone(),
-                    status: PaymentStatus::Approved,
-                    amount,
-                    currency,
-                    installment,
-                    provider_payment_id: cb.get("TransId").map(Into::into),
-                    auth_code: cb.get("AuthCode").map(Into::into),
-                    host_reference: cb.get("HostRefNum").map(Into::into),
-                    decline: None,
-                    raw: callback_raw(cb),
-                })
-            }
-            StoreType::ThreeD => {
-                // The amount and currency come from the hashed callback, so they
-                // are exactly what the shopper authenticated.
-                let body = [
-                    tag("Type", "Auth"),
-                    tag("IPAddress", cb.get("clientIp").unwrap_or("127.0.0.1")),
-                    tag("OrderId", &oid),
-                    tag("Total", cb.require("amount")?),
-                    tag("Currency", cb.require("currency")?),
-                    tag("Taksit", cb.get("taksit").unwrap_or_default()),
-                    tag("Number", cb.require("md")?),
-                    tag("PayerTxnId", cb.get("xid").unwrap_or_default()),
-                    tag("PayerSecurityLevel", cb.get("eci").unwrap_or_default()),
-                    tag("PayerAuthenticationCode", cb.get("cavv").unwrap_or_default()),
-                    tag("Mode", "P"),
-                ]
-                .concat();
-                let r = self.call(&body).await?;
-                let approved = r.approved();
-                Ok(Payment {
-                    order_id: oid.clone(),
-                    status: if approved { PaymentStatus::Approved } else { PaymentStatus::Declined },
-                    amount,
-                    currency,
-                    installment,
-                    provider_payment_id: r.get("TransId"),
-                    auth_code: r.get("AuthCode"),
-                    host_reference: r.get("HostRefNum"),
-                    decline: (!approved).then(|| r.decline()),
-                    raw: r.raw(),
-                })
-            }
-        }
+    async fn start_3ds_preauth(&self, req: &PaymentRequest) -> Result<ThreeDsSession> {
+        Ok(ThreeDsSession {
+            order_id: req.order_id.clone(),
+            provider_payment_id: None,
+            next_action: NextAction::Form { form: self.preauth_form(req)? },
+            resume: Some(ResumeState("preauth".into())),
+        })
     }
 
-    async fn refund(&self, req: &RefundRequest) -> Result<OperationResult> {
-        let body = [
-            tag("Type", "Credit"),
-            tag("OrderId", &req.order_id),
-            tag("Total", &req.amount.to_decimal_string()),
-            tag("Currency", req.currency.iso_numeric()),
-        ]
-        .concat();
-        let r = self.call(&body).await?;
+    /// `PostAuth` (provizyon kapama). `amount: None` captures the whole hold.
+    async fn capture(&self, req: &CaptureRequest) -> Result<OperationResult> {
+        let total = req.amount.map(|a| a.to_decimal_string());
+        let mut body = vec![tag("Type", "PostAuth"), tag("OrderId", &req.order_id)];
+        if let Some(total) = &total {
+            body.push(tag("Total", total));
+            body.push(tag("Currency", req.currency.iso_numeric()));
+        }
+        let r = self.call(&body.concat()).await?;
         Ok(OperationResult {
             success: r.approved(),
             order_id: req.order_id.clone(),
@@ -616,6 +496,18 @@ impl Gateway for Nestpay {
             decline: (!r.approved()).then(|| r.decline()),
             raw: r.raw(),
         })
+    }
+
+    async fn complete_3ds(&self, cb: &Callback) -> Result<Payment> {
+        self.complete(cb, false).await
+    }
+
+    async fn complete_3ds_resumed(&self, cb: &Callback, resume: Option<&ResumeState>) -> Result<Payment> {
+        self.complete(cb, resume.is_some_and(|r| r.0 == "preauth")).await
+    }
+
+    async fn refund(&self, req: &RefundRequest) -> Result<OperationResult> {
+        self.refund_inner(req).await
     }
 
     async fn cancel(&self, req: &CancelRequest) -> Result<OperationResult> {
@@ -688,6 +580,112 @@ pub fn md_status_message(md: &str) -> &'static str {
     }
 }
 
+impl Nestpay {
+    async fn complete(&self, cb: &Callback, preauth: bool) -> Result<Payment> {
+        // Every callback, success or failure, carries a HASH over all its fields.
+        self.verify_callback(cb)?;
+        // `TranType` is echoed under the hash, so the shopper can't flip it.
+        let preauth = preauth || cb.get("TranType") == Some("PreAuth");
+        let ok_status = if preauth { PaymentStatus::Authorized } else { PaymentStatus::Approved };
+        let oid = cb.get("oid").or_else(|| cb.get("ReturnOid")).unwrap_or_default().to_string();
+        let md_status = cb.get("mdStatus").unwrap_or_default();
+        let amount = cb.get("amount").and_then(|a| Amount::parse_rounded(&a.replace(',', ".")).ok());
+        let currency = cb.get("currency").and_then(Currency::from_code);
+        let installment = cb.get("taksit").and_then(|t| t.parse().ok()).or(Some(1));
+        let declined = |code: Option<String>, message: Option<String>| Payment {
+            order_id: oid.clone(),
+            status: PaymentStatus::Declined,
+            amount,
+            currency,
+            installment,
+            provider_payment_id: cb.get("TransId").filter(|s| !s.is_empty()).map(Into::into),
+            auth_code: None,
+            host_reference: None,
+            decline: Some(Decline { code, message }),
+            raw: callback_raw(cb),
+        };
+
+        if !self.md_status_ok(md_status) {
+            let message = cb
+                .get("mdErrorMsg")
+                .or_else(|| cb.get("ErrMsg"))
+                .map(Into::into)
+                .or_else(|| Some(md_status_message(md_status).into()));
+            return Ok(declined(Some(format!("mdStatus={md_status}")), message));
+        }
+
+        match self.config.store_type {
+            StoreType::ThreeDPay => {
+                if cb.get("ProcReturnCode") != Some("00") {
+                    return Ok(declined(cb.get("ProcReturnCode").map(Into::into), cb.get("ErrMsg").map(Into::into)));
+                }
+                Ok(Payment {
+                    order_id: oid.clone(),
+                    status: ok_status,
+                    amount,
+                    currency,
+                    installment,
+                    provider_payment_id: cb.get("TransId").map(Into::into),
+                    auth_code: cb.get("AuthCode").map(Into::into),
+                    host_reference: cb.get("HostRefNum").map(Into::into),
+                    decline: None,
+                    raw: callback_raw(cb),
+                })
+            }
+            StoreType::ThreeD => {
+                // The amount and currency come from the hashed callback, so they
+                // are exactly what the shopper authenticated.
+                let body = [
+                    tag("Type", if preauth { "PreAuth" } else { "Auth" }),
+                    tag("IPAddress", cb.get("clientIp").unwrap_or("127.0.0.1")),
+                    tag("OrderId", &oid),
+                    tag("Total", cb.require("amount")?),
+                    tag("Currency", cb.require("currency")?),
+                    tag("Taksit", cb.get("taksit").unwrap_or_default()),
+                    tag("Number", cb.require("md")?),
+                    tag("PayerTxnId", cb.get("xid").unwrap_or_default()),
+                    tag("PayerSecurityLevel", cb.get("eci").unwrap_or_default()),
+                    tag("PayerAuthenticationCode", cb.get("cavv").unwrap_or_default()),
+                    tag("Mode", "P"),
+                ]
+                .concat();
+                let r = self.call(&body).await?;
+                let approved = r.approved();
+                Ok(Payment {
+                    order_id: oid.clone(),
+                    status: if approved { ok_status } else { PaymentStatus::Declined },
+                    amount,
+                    currency,
+                    installment,
+                    provider_payment_id: r.get("TransId"),
+                    auth_code: r.get("AuthCode"),
+                    host_reference: r.get("HostRefNum"),
+                    decline: (!approved).then(|| r.decline()),
+                    raw: r.raw(),
+                })
+            }
+        }
+    }
+
+    async fn refund_inner(&self, req: &RefundRequest) -> Result<OperationResult> {
+        let body = [
+            tag("Type", "Credit"),
+            tag("OrderId", &req.order_id),
+            tag("Total", &req.amount.to_decimal_string()),
+            tag("Currency", req.currency.iso_numeric()),
+        ]
+        .concat();
+        let r = self.call(&body).await?;
+        Ok(OperationResult {
+            success: r.approved(),
+            order_id: req.order_id.clone(),
+            reference: r.get("TransId"),
+            decline: (!r.approved()).then(|| r.decline()),
+            raw: r.raw(),
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -738,7 +736,7 @@ mod tests {
     fn form_hash_is_over_every_posted_field() {
         let np = Nestpay::new(NestpayConfig::new(Bank::AssecoTest, "700655000200", "TRPS0200", "u", "p"));
         let req = crate::testing::sample_request("https://shop.example/cb");
-        let form = np.form_with_rnd(&req, "0123456789ABCDEFGHIJ").unwrap();
+        let form = np.form_with_rnd(&req, "0123456789ABCDEFGHIJ", "Auth").unwrap();
         let (last_key, last_val) = form.fields.last().unwrap();
         assert_eq!(last_key, "hash");
         let recomputed =

@@ -1,0 +1,36 @@
+name: Bug report
+description: Something tahsilat does wrong, or a provider answer it doesn't expect
+labels: [bug]
+body:
+  - type: dropdown
+    id: provider
+    attributes:
+      label: Provider
+      options: [iyzico, PayTR, NestPay, Garanti, PayFor, InterPos, PosNet, PayFlex, Mock, Not provider-specific]
+    validations:
+      required: true
+  - type: dropdown
+    id: env
+    attributes:
+      label: Environment
+      options: [Sandbox / test, Production]
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what you expected
+    validations:
+      required: true
+  - type: textarea
+    id: response
+    attributes:
+      label: Provider request / response
+      description: >-
+        Remove card numbers, CVV, passwords, store keys and API keys before pasting.
+        A masked card (552879******0008) is fine.
+      render: text
+  - type: input
+    id: version
+    attributes:
+      label: tahsilat version or commit

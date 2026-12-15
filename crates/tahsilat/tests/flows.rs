@@ -66,6 +66,222 @@ mod iyzico {
         assert!(matches!(err, Error::InvalidSignature(_)), "{err}");
     }
 
+    fn sig(fields: &[&str]) -> String {
+        hmac_sha256_hex(SECRET, &fields.join(":"))
+    }
+
+    #[tokio::test]
+    async fn checkout_form_redirects_and_binds_the_token_to_the_order() {
+        use tahsilat::testing::sample_hosted_request;
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/payment/iyzipos/checkoutform/initialize/auth/ecom"))
+            .and(ValidIyzicoSignature)
+            .and(body_string_contains("\"callbackUrl\":\"https://shop.example/cb\",\"currency\":\"TRY\",\"paidPrice\":\"149.9\",\"enabledInstallments\":[1,2,3,6]}"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "status": "success", "conversationId": "ORD-1001", "token": "tok-1",
+                "paymentPageUrl": "https://sandbox-cpp.iyzipay.com?token=tok-1",
+                "signature": sig(&["ORD-1001", "tok-1"]),
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let session = gateway(&server).start_hosted(&sample_hosted_request("https://shop.example/cb")).await.unwrap();
+        assert_eq!(
+            session.next_action,
+            NextAction::Redirect { url: "https://sandbox-cpp.iyzipay.com?token=tok-1".into() }
+        );
+        let resume = session.resume.expect("the token is kept to bind the callback");
+
+        // Someone posts another checkout's token to this order's callback.
+        let forged: Callback = [("token", "tok-OTHER")].into_iter().collect();
+        let err = gateway(&server).complete_3ds_resumed(&forged, Some(&resume)).await.unwrap_err();
+        assert!(matches!(err, Error::InvalidSignature(_)), "{err}");
+    }
+
+    fn retrieve_response(payment_status: &str, fraud: i64) -> serde_json::Value {
+        serde_json::json!({
+            "status": "success", "conversationId": "ORD-1001", "basketId": "ORD-1001", "token": "tok-1",
+            "paymentStatus": payment_status, "fraudStatus": fraud, "paymentId": "P-9", "currency": "TRY",
+            "price": 149.9, "paidPrice": 154.3, "installment": 3, "authCode": "A1",
+            "signature": sig(&[payment_status, "P-9", "TRY", "ORD-1001", "ORD-1001", "154.3", "149.9", "tok-1"]),
+        })
+    }
+
+    async fn retrieve_with(response: serde_json::Value) -> tahsilat::Result<tahsilat::Payment> {
+        let server = MockServer::start().await;
+        Mock::given(path("/payment/iyzipos/checkoutform/auth/ecom/detail"))
+            .and(ValidIyzicoSignature)
+            .and(body_string_contains("\"token\":\"tok-1\""))
+            .respond_with(ResponseTemplate::new(200).set_body_json(response))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let cb: Callback = [("token", "tok-1")].into_iter().collect();
+        let resume = tahsilat::ResumeState("cf;ORD-1001;tok-1".into());
+        gateway(&server).complete_3ds_resumed(&cb, Some(&resume)).await
+    }
+
+    #[tokio::test]
+    async fn checkout_form_result_is_fetched_and_verified() {
+        let p = retrieve_with(retrieve_response("SUCCESS", 1)).await.unwrap();
+        assert_eq!(p.status, PaymentStatus::Approved);
+        assert_eq!(p.provider_payment_id.as_deref(), Some("P-9"));
+        assert_eq!(p.amount, Some(Amount::from_minor(15_430)), "paidPrice includes the installment fee");
+        assert_eq!(p.installment, Some(3));
+    }
+
+    #[tokio::test]
+    async fn checkout_form_under_fraud_review_stays_pending_and_failure_declines() {
+        assert_eq!(retrieve_with(retrieve_response("SUCCESS", 0)).await.unwrap().status, PaymentStatus::Pending);
+        assert_eq!(retrieve_with(retrieve_response("SUCCESS", -1)).await.unwrap().status, PaymentStatus::Declined);
+        assert_eq!(retrieve_with(retrieve_response("FAILURE", 1)).await.unwrap().status, PaymentStatus::Declined);
+        assert_eq!(retrieve_with(retrieve_response("INIT_THREEDS", 1)).await.unwrap().status, PaymentStatus::Pending);
+        // An unsigned "failure" (e.g. the shopper posting the token before paying)
+        // is an error, so the order stays pending instead of being declined.
+        let early = retrieve_with(serde_json::json!({
+            "status": "failure", "errorCode": "5149", "errorMessage": "Odeme bulunamadi", "conversationId": "ORD-1001",
+        }))
+        .await
+        .unwrap_err();
+        assert!(matches!(&early, Error::Provider { code, .. } if code == "5149"), "{early}");
+    }
+
+    #[tokio::test]
+    async fn a_checkout_form_order_ignores_3ds_style_callbacks() {
+        let server = MockServer::start().await;
+        Mock::given(path("/payment/3dsecure/auth"))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let resume = tahsilat::ResumeState("cf;ORD-1001;tok-1".into());
+        // A third party posts a "failed 3D Secure" for a pending Checkout Form order.
+        let forged: Callback =
+            [("paymentId", "1"), ("status", "failure"), ("conversationId", "ORD-1001"), ("mdStatus", "0")]
+                .into_iter()
+                .collect();
+        let err = gateway(&server).complete_3ds_resumed(&forged, Some(&resume)).await.unwrap_err();
+        assert!(matches!(err, Error::InvalidSignature(_)), "{err}");
+    }
+
+    #[tokio::test]
+    async fn status_respects_fraud_review_and_pre_auth() {
+        async fn status_with(extra: serde_json::Value) -> PaymentStatus {
+            let server = MockServer::start().await;
+            let mut body = serde_json::json!({
+                "status": "success", "paymentStatus": "SUCCESS", "paymentId": "P-9", "currency": "TRY",
+                "basketId": "ORD-1001", "conversationId": "ORD-1001", "price": 149.9, "paidPrice": 149.9,
+                "signature": sig(&["P-9", "TRY", "ORD-1001", "ORD-1001", "149.9", "149.9"]),
+            });
+            for (k, v) in extra.as_object().unwrap() {
+                body[k] = v.clone();
+            }
+            Mock::given(path("/payment/detail"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(body))
+                .mount(&server)
+                .await;
+            let req = tahsilat::StatusRequest { order_id: "ORD-1001".into(), provider_payment_id: Some("P-9".into()) };
+            gateway(&server).status(&req).await.unwrap().status
+        }
+        assert_eq!(status_with(serde_json::json!({})).await, PaymentStatus::Approved);
+        assert_eq!(status_with(serde_json::json!({ "fraudStatus": 0 })).await, PaymentStatus::Pending);
+        assert_eq!(status_with(serde_json::json!({ "fraudStatus": -1 })).await, PaymentStatus::Declined);
+        assert_eq!(status_with(serde_json::json!({ "phase": "PRE_AUTH" })).await, PaymentStatus::Authorized);
+    }
+
+    #[tokio::test]
+    async fn checkout_form_result_must_be_signed_and_for_this_order() {
+        let mut forged = retrieve_response("SUCCESS", 1);
+        forged["paidPrice"] = serde_json::json!(1.0);
+        assert!(matches!(retrieve_with(forged).await.unwrap_err(), Error::InvalidSignature(_)));
+
+        let mut other = retrieve_response("SUCCESS", 1);
+        other["conversationId"] = "ORD-OTHER".into();
+        other["signature"] = sig(&["SUCCESS", "P-9", "TRY", "ORD-1001", "ORD-OTHER", "154.3", "149.9", "tok-1"]).into();
+        assert!(matches!(retrieve_with(other).await.unwrap_err(), Error::InvalidSignature(_)));
+    }
+
+    #[tokio::test]
+    async fn preauth_holds_the_amount_and_postauth_captures_part_of_it() {
+        let server = MockServer::start().await;
+        Mock::given(path("/payment/3dsecure/initialize/preauth"))
+            .and(ValidIyzicoSignature)
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "status": "success", "paymentId": "P-1", "conversationId": "ORD-1001",
+                "threeDSHtmlContent": b64(b"<html/>"), "signature": sig(&["P-1", "ORD-1001"]),
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(path("/payment/3dsecure/auth"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "status": "success", "paymentId": "P-1", "conversationId": "ORD-1001", "basketId": "ORD-1001",
+                "currency": "TRY", "price": 149.9, "paidPrice": 149.9, "phase": "PRE_AUTH",
+                "signature": sig(&["P-1", "TRY", "ORD-1001", "ORD-1001", "149.9", "149.9"]),
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(path("/payment/postauth"))
+            .and(ValidIyzicoSignature)
+            .and(body_string_contains(
+                "{\"locale\":\"tr\",\"conversationId\":\"ORD-1001\",\"paymentId\":\"P-1\",\"ip\":\"85.34.78.112\",\"paidPrice\":\"100.0\",\"currency\":\"TRY\"}",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "status": "success", "paymentId": "P-1", "conversationId": "ORD-1001", "basketId": "ORD-1001",
+                "currency": "TRY", "price": 149.9, "paidPrice": 100,
+                "signature": sig(&["P-1", "TRY", "ORD-1001", "ORD-1001", "100", "149.9"]),
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let gw = gateway(&server);
+        let session = gw.start_3ds_preauth(&sample_request("https://shop.example/cb")).await.unwrap();
+        let payment = gw.complete_3ds_resumed(&callback("1"), session.resume.as_ref()).await.unwrap();
+        assert_eq!(payment.status, PaymentStatus::Authorized);
+        let captured = gw
+            .capture(&tahsilat::CaptureRequest {
+                order_id: "ORD-1001".into(),
+                provider_payment_id: Some("P-1".into()),
+                amount: Some(Amount::from_minor(10_000)),
+                currency: tahsilat::Currency::Try,
+                ip: Some("85.34.78.112".into()),
+            })
+            .await
+            .unwrap();
+        assert!(captured.success);
+    }
+
+    #[tokio::test]
+    async fn a_signed_callback_with_a_wrong_signature_never_reaches_iyzico() {
+        let server = MockServer::start().await;
+        Mock::given(path("/payment/3dsecure/auth"))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let mut cb = callback("1");
+        cb.fields.insert("signature".into(), "00ff".into());
+        let err = gateway(&server).complete_3ds(&cb).await.unwrap_err();
+        assert!(matches!(err, Error::InvalidSignature(_)), "{err}");
+
+        let mut good = callback("1");
+        let fields: Vec<String> = ["conversationData", "conversationId", "mdStatus", "paymentId", "status"]
+            .iter()
+            .map(|f| good.get(f).unwrap_or_default().to_string())
+            .collect();
+        good.fields.insert("signature".into(), hmac_sha256_hex(SECRET, &fields.join(":")));
+        let real = MockServer::start().await;
+        Mock::given(path("/payment/3dsecure/auth"))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(1)
+            .mount(&real)
+            .await;
+        assert!(gateway(&real).complete_3ds(&good).await.is_err(), "verified, then calls iyzico (500 here)");
+    }
+
     fn callback(md_status: &str) -> Callback {
         [
             ("status", "success"),
@@ -127,6 +343,56 @@ mod paytr {
         let mut req = sample_request("https://shop.example/cb");
         req.order_id = "ORD1001".into();
         req
+    }
+
+    #[tokio::test]
+    async fn iframe_gets_a_token_and_embeds_the_payment_page() {
+        let server = MockServer::start().await;
+        let p = gateway(server.uri());
+        let mut req = tahsilat::testing::sample_hosted_request("https://shop.example/cb");
+        req.order_id = "ORD1001".into();
+        let fields = p.iframe_fields(&req).unwrap();
+        let get = |k: &str| fields.iter().find(|(n, _)| *n == k).map(|(_, v)| v.clone()).unwrap();
+        assert_eq!(get("payment_amount"), "14990", "kuruş, not a decimal");
+        assert_eq!((get("no_installment").as_str(), get("max_installment").as_str()), ("0", "6"));
+        let expected =
+            p.iframe_token("85.34.78.112", "ORD1001", &get("email"), "14990", &get("user_basket"), "0", "6", "TL", "1");
+        assert_eq!(get("paytr_token"), expected);
+
+        Mock::given(method("POST"))
+            .and(path("/odeme/api/get-token"))
+            .and(body_string_contains(format!("paytr_token={}", urlencode(&expected))))
+            .and(body_string_contains("payment_amount=14990"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({ "status": "success", "token": "abc123" })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let session = p.start_hosted(&req).await.unwrap();
+        let html = session.next_action.to_html();
+        assert!(html.contains(&format!("{}/odeme/guvenli/abc123", server.uri())), "{html}");
+        assert!(session.resume.is_none(), "completion is the signed server notification");
+    }
+
+    #[tokio::test]
+    async fn iframe_token_failure_is_a_provider_error() {
+        let server = MockServer::start().await;
+        Mock::given(path("/odeme/api/get-token"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "status": "failed", "reason": "paytr_token gecersiz" })),
+            )
+            .mount(&server)
+            .await;
+        let mut req = tahsilat::testing::sample_hosted_request("https://shop.example/cb");
+        req.order_id = "ORD1001".into();
+        let err = gateway(server.uri()).start_hosted(&req).await.unwrap_err();
+        assert!(err.to_string().contains("paytr_token gecersiz"), "{err}");
+    }
+
+    fn urlencode(s: &str) -> String {
+        url::form_urlencoded::byte_serialize(s.as_bytes()).collect()
     }
 
     #[tokio::test]
@@ -269,6 +535,53 @@ mod nestpay {
         assert_eq!(payment.provider_payment_id.as_deref(), Some("23253WkfD10806"));
         assert_eq!(payment.amount, Some(Amount::from_minor(14_990)));
         assert_eq!(payment.raw["Extra/CARDISSUER"], "İŞ BANKASI");
+    }
+
+    const APPROVED_XML: &str = "<CC5Response><OrderId>ORD-1001</OrderId><Response>Approved</Response><AuthCode>P1</AuthCode><ProcReturnCode>00</ProcReturnCode><TransId>T-1</TransId><ErrMsg></ErrMsg></CC5Response>";
+
+    #[tokio::test]
+    async fn preauth_form_is_hashed_with_tran_type_preauth() {
+        let server = MockServer::start().await;
+        let session = gateway(&server).start_3ds_preauth(&sample_request("https://shop.example/cb")).await.unwrap();
+        let NextAction::Form { form } = session.next_action else { panic!("expected a form") };
+        assert!(form.fields.iter().any(|(k, v)| k == "TranType" && v == "PreAuth"));
+        let (hashed, hash): (Vec<_>, Vec<_>) = form.fields.iter().partition(|(k, _)| k != "hash");
+        assert_eq!(ver3_hash(hashed.iter().map(|(k, v)| (k.as_str(), v.as_str())), STORE_KEY), hash[0].1);
+        assert!(session.resume.is_some());
+    }
+
+    #[tokio::test]
+    async fn preauth_completes_as_authorized_and_post_auth_captures() {
+        let server = MockServer::start().await;
+        Mock::given(path("/fim/api"))
+            .and(body_string_contains("<Type>PreAuth</Type>"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(APPROVED_XML))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(path("/fim/api"))
+            .and(body_string_contains(
+                "<Type>PostAuth</Type><OrderId>ORD-1001</OrderId><Total>100.00</Total><Currency>949</Currency>",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_string(APPROVED_XML))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let gw = gateway(&server);
+        let resume = tahsilat::ResumeState("preauth".into());
+        let payment = gw.complete_3ds_resumed(&bank_callback("1"), Some(&resume)).await.unwrap();
+        assert_eq!(payment.status, PaymentStatus::Authorized);
+        let captured = gw
+            .capture(&tahsilat::CaptureRequest {
+                order_id: "ORD-1001".into(),
+                provider_payment_id: None,
+                amount: Some(Amount::from_minor(10_000)),
+                currency: tahsilat::Currency::Try,
+                ip: None,
+            })
+            .await
+            .unwrap();
+        assert!(captured.success);
     }
 
     #[tokio::test]

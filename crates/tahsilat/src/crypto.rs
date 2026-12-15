@@ -25,6 +25,25 @@ pub fn sha512_b64(data: &str) -> String {
     B64.encode(Sha512::digest(data.as_bytes()))
 }
 
+/// Upper-case hex SHA-512 (Garanti).
+pub fn sha512_hex_upper(data: &[u8]) -> String {
+    hex::encode_upper(Sha512::digest(data))
+}
+
+pub fn sha256_b64(data: &[u8]) -> String {
+    B64.encode(Sha256::digest(data))
+}
+
+/// SHA-1 is broken for collision resistance; banks still use it for request
+/// hashes keyed with a secret, so it is here only for them.
+pub fn sha1_b64(data: &[u8]) -> String {
+    B64.encode(sha1::Sha1::digest(data))
+}
+
+pub fn sha1_hex_upper(data: &[u8]) -> String {
+    hex::encode_upper(sha1::Sha1::digest(data))
+}
+
 pub fn b64(data: &[u8]) -> String {
     B64.encode(data)
 }

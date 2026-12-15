@@ -1,6 +1,6 @@
 [package]
 name = "tahsilat-server"
-description = "Self-hosted payment gateway for Turkish providers: one REST API and signed webhooks over iyzico, PayTR and bank virtual POS."
+description = "Self-hosted payment gateway for Turkish providers: one REST API, SQLite store and signed webhooks over iyzico, PayTR and bank virtual POS."
 readme = "../../README.md"
 version.workspace = true
 edition.workspace = true
@@ -16,17 +16,19 @@ name = "tahsilat-server"
 path = "src/main.rs"
 
 [dependencies]
-tahsilat = { path = "../tahsilat", version = "0.1.0" }
+tahsilat = { path = "../tahsilat", version = "0.1.0", features = ["mock"] }
 axum = { version = "0.8", features = ["macros"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal", "time", "sync"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal", "time", "sync", "io-util"] }
 toml = "0.8"
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"] }
 url = "2"
 zeroize = "1"
+rusqlite = { version = "0.40.2", features = ["bundled", "fallible_uint"] }
+tower-http = { version = "0.7.1", features = ["trace", "timeout", "request-id"] }
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }

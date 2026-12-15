@@ -8,10 +8,15 @@ listen = "0.0.0.0:8080"
 # Banks POST the 3D Secure result to {public_url}/v1/callback/...
 public_url = "https://pay.example.com"
 
+# Payments and undelivered webhooks are kept here and survive restarts.
+# Leave it out only for experiments: without it a restart forgets everything.
+database = "/var/lib/tahsilat/tahsilat.db"
+
 # Bearer tokens your backend uses to call the /v1 API (at least 16 characters).
 api_keys = ["${TAHSILAT_API_KEY}"]
 
-# Signed events: payment.approved, payment.declined, payment.refunded, payment.cancelled.
+# Signed events: payment.approved, payment.authorized, payment.captured,
+# payment.declined, payment.refunded, payment.cancelled.
 [webhook]
 url = "https://shop.example.com/webhooks/tahsilat"
 secret = "${TAHSILAT_WEBHOOK_SECRET}"
@@ -25,8 +30,8 @@ api_key = "${IYZICO_API_KEY}"
 secret_key = "${IYZICO_SECRET_KEY}"
 sandbox = true
 
-# PayTR Direct API. Set the "Bildirim URL" in the PayTR panel to
-# {public_url}/v1/notify/paytr
+# PayTR Direct API and iFrame (payments created without a card). Set the
+# "Bildirim URL" in the PayTR panel to {public_url}/v1/notify/paytr
 [providers.paytr]
 type = "paytr"
 merchant_id = "${PAYTR_MERCHANT_ID}"
@@ -46,6 +51,57 @@ api_user = "ISBANKAPI"
 api_password = "ISBANK07"
 store_type = "3d"               # or "3d_pay"
 allow_half_3d = false
+
+# Garanti BBVA. test = true uses the bank's test environment.
+[providers.garanti]
+type = "garanti"
+merchant_id = "${GARANTI_MERCHANT_ID}"
+terminal_id = "${GARANTI_TERMINAL_ID}"
+prov_user = "PROVAUT"
+prov_password = "${GARANTI_PROV_PASSWORD}"
+store_key = "${GARANTI_STORE_KEY}"
+# refund_user = "PROVRFN"                       # if the bank gave you one
+# refund_password = "${GARANTI_REFUND_PASSWORD}"
+store_type = "3d"                                # or "3d_pay"
+test = true
+
+# QNB PayFor. For other PayFor banks set gate_url / host_url / api_url.
+[providers.qnb]
+type = "payfor"
+merchant_id = "${QNB_MERCHANT_ID}"
+user_code = "${QNB_USER_CODE}"
+user_pass = "${QNB_USER_PASS}"
+store_key = "${QNB_STORE_KEY}"
+store_type = "3d"                                # "3d_pay" or "3d_host"
+test = true
+
+# DenizBank InterVPOS.
+[providers.denizbank]
+type = "interpos"
+shop_code = "${DENIZ_SHOP_CODE}"
+user_code = "${DENIZ_USER_CODE}"
+user_pass = "${DENIZ_USER_PASS}"
+merchant_pass = "${DENIZ_MERCHANT_PASS}"
+store_type = "3d"                                # "3d_pay" or "3d_host"
+test = true
+
+# Yapı Kredi PosNet.
+[providers.yapikredi]
+type = "posnet"
+merchant_id = "${YKB_MERCHANT_ID}"
+terminal_id = "${YKB_TERMINAL_ID}"
+posnet_id = "${YKB_POSNET_ID}"
+enc_key = "${YKB_ENC_KEY}"
+test = true
+
+# PayFlex (VakıfBank). bank = vakifbank | vakifbank_test | ziraat | isbank
+[providers.vakifbank]
+type = "payflex"
+bank = "vakifbank_test"
+merchant_id = "${VAKIF_MERCHANT_ID}"
+password = "${VAKIF_PASSWORD}"
+terminal_no = "${VAKIF_TERMINAL_NO}"
+server_ip = "203.0.113.10"                       # this server's IP, registered with the bank
 
 # A provider that needs no account: shows its own approve/decline page.
 [providers.mock]

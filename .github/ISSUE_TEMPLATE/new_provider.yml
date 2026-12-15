@@ -1,0 +1,24 @@
+name: New provider
+description: Ask for, or offer to add, a payment provider or bank
+labels: [provider]
+body:
+  - type: input
+    id: name
+    attributes:
+      label: Provider / bank
+    validations:
+      required: true
+  - type: textarea
+    id: docs
+    attributes:
+      label: Public documentation or official SDK
+      description: Every provider needs known-answer vectors from the provider's own material.
+    validations:
+      required: true
+  - type: checkboxes
+    id: help
+    attributes:
+      label: Can you help?
+      options:
+        - label: I have test (sandbox) credentials for it
+        - label: I can open a pull request

@@ -1,6 +1,6 @@
 [package]
 name = "tahsilat"
-description = "One API for Turkish payment providers: iyzico, PayTR and NestPay bank virtual POS (Akbank, İşbank, Halkbank, Ziraat, TEB…) with 3D Secure."
+description = "One API for Turkish payments: iyzico, PayTR and bank virtual POS (NestPay, Garanti, Yapı Kredi PosNet, VakıfBank PayFlex, QNB PayFor, DenizBank InterPos) with 3D Secure, hosted pages and pre-authorization."
 readme = "../../README.md"
 version.workspace = true
 edition.workspace = true
@@ -12,11 +12,19 @@ keywords.workspace = true
 categories.workspace = true
 
 [features]
-default = ["iyzico", "paytr", "nestpay", "mock"]
+default = ["iyzico", "paytr", "nestpay", "garanti", "payfor", "interpos", "posnet", "payflex"]
 iyzico = []
 paytr = []
-nestpay = ["dep:quick-xml"]
+nestpay = ["xml"]
+garanti = ["xml"]
+payfor = ["xml"]
+interpos = []
+posnet = ["xml"]
+payflex = ["xml"]
+# A local fake bank for demos and tests. Not in `default`: production builds don't ship it.
 mock = []
+# Internal: shared XML helpers.
+xml = ["dep:quick-xml"]
 
 [dependencies]
 async-trait = "0.1"
@@ -28,6 +36,7 @@ rand = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha1 = "0.10"
 sha2 = "0.10"
 thiserror = "2"
 tracing = "0.1"
@@ -45,3 +54,23 @@ required-features = ["iyzico", "paytr", "nestpay"]
 [[test]]
 name = "flows"
 required-features = ["iyzico", "paytr", "nestpay"]
+
+[[test]]
+name = "garanti"
+required-features = ["garanti"]
+
+[[test]]
+name = "payfor"
+required-features = ["payfor"]
+
+[[test]]
+name = "interpos"
+required-features = ["interpos"]
+
+[[test]]
+name = "posnet"
+required-features = ["posnet"]
+
+[[test]]
+name = "payflex"
+required-features = ["payflex"]

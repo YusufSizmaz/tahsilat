@@ -30,6 +30,25 @@ mod paytr {
         assert_eq!(t("", "1"), "YWg58gkGMaFcih8ggzK0Nr9mBiQo3bpk9yOXEmjs9Qs=");
     }
 
+    /// The iFrame `get-token` order, computed independently (Python hmac) from
+    /// PayTR's PHP sample with its placeholder credentials. PayTR publishes no
+    /// numeric vector.
+    #[test]
+    fn iframe_token() {
+        let p = Paytr::new(PaytrConfig::new("XXXXXX", "YYYYYYYYYYYYYY", "ZZZZZZZZZZZZZZ"));
+        let basket = tahsilat::crypto::b64(
+            br#"[["Sample Product 1","18.00",1],["Sample Product 2","33.25",2],["Sample Product 3","45.42",1]]"#,
+        );
+        assert_eq!(
+            basket,
+            "W1siU2FtcGxlIFByb2R1Y3QgMSIsIjE4LjAwIiwxXSxbIlNhbXBsZSBQcm9kdWN0IDIiLCIzMy4yNSIsMl0sWyJTYW1wbGUgUHJvZHVjdCAzIiwiNDUuNDIiLDFdXQ=="
+        );
+        let token = p.iframe_token("1.2.3.4", "OID123456", "test@example.com", "12992", &basket, "0", "0", "TL", "1");
+        assert_eq!(token, "0eikFlF7DTjV7ZhZA3GzN3D8Hh0sRbHwZ501jcbmoD4=");
+        let p = Paytr::new(PaytrConfig::new("XXXXXX", "YYYYYYYYYYYYYY", "ZZZZZZZZZZZZZZ"));
+        assert_eq!(p.callback_hash("OID123456", "success", "12992"), "6HxSWsdkR3kL8atTGpUclUar7lQF0pSBL8rhQvevzo4=");
+    }
+
     #[test]
     fn callback_hash() {
         let p = client();

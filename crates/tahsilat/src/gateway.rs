@@ -11,6 +11,11 @@ pub enum ProviderKind {
     Iyzico,
     Paytr,
     Nestpay,
+    Garanti,
+    Payfor,
+    Interpos,
+    Posnet,
+    Payflex,
     Mock,
 }
 
@@ -20,6 +25,11 @@ impl ProviderKind {
             ProviderKind::Iyzico => "iyzico",
             ProviderKind::Paytr => "paytr",
             ProviderKind::Nestpay => "nestpay",
+            ProviderKind::Garanti => "garanti",
+            ProviderKind::Payfor => "payfor",
+            ProviderKind::Interpos => "interpos",
+            ProviderKind::Posnet => "posnet",
+            ProviderKind::Payflex => "payflex",
             ProviderKind::Mock => "mock",
         }
     }
@@ -81,6 +91,34 @@ pub trait Gateway: Send + Sync {
     /// [`Error::InvalidSignature`]; a declined card returns `Ok` with
     /// `PaymentStatus::Declined`.
     async fn complete_3ds(&self, callback: &Callback) -> Result<Payment>;
+
+    /// [`Gateway::complete_3ds`] with the [`ThreeDsSession::resume`] state
+    /// `start_3ds` returned. Providers that need no state ignore it.
+    async fn complete_3ds_resumed(&self, callback: &Callback, resume: Option<&ResumeState>) -> Result<Payment> {
+        let _ = resume;
+        self.complete_3ds(callback).await
+    }
+
+    /// Like [`Gateway::start_3ds`] but only holds the amount on the card
+    /// (ön provizyon). The payment completes as [`PaymentStatus::Authorized`];
+    /// take the money with [`Gateway::capture`] or release it with [`Gateway::cancel`].
+    async fn start_3ds_preauth(&self, req: &PaymentRequest) -> Result<ThreeDsSession> {
+        let _ = req;
+        Err(Error::Unsupported { provider: self.kind().as_str(), operation: "pre-authorization" })
+    }
+
+    /// Captures a pre-authorized payment, fully or partly.
+    async fn capture(&self, req: &CaptureRequest) -> Result<OperationResult> {
+        let _ = req;
+        Err(Error::Unsupported { provider: self.kind().as_str(), operation: "capture" })
+    }
+
+    /// Starts a payment on the provider's hosted page; no card data passes
+    /// through you. Completes through the same callback / notification as 3D Secure.
+    async fn start_hosted(&self, req: &HostedRequest) -> Result<ThreeDsSession> {
+        let _ = req;
+        Err(Error::Unsupported { provider: self.kind().as_str(), operation: "hosted payment page" })
+    }
 
     async fn refund(&self, req: &RefundRequest) -> Result<OperationResult>;
 

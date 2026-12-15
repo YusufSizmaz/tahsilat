@@ -3,11 +3,11 @@
 # tahsilat
 
 **Türkiye'deki ödeme altyapıları için tek API.**<br>
-iyzico, PayTR ve onlarca banka sanal POS'u tek bir Rust kütüphanesinde ve kendi sunucunuzda çalışan bir REST servisinde. 3D Secure, imzalı webhook'lar ve her sağlayıcının kendi referans koduyla test edilmiş hash'ler dahil.
+iyzico, PayTR ve Türkiye'deki bankaların çoğunun sanal POS'u tek bir Rust kütüphanesinde ve kendi sunucunuzda çalışan bir REST servisinde. 3D Secure, ortak ödeme sayfası, ön provizyon, imzalı webhook'lar ve her sağlayıcının kendi referans koduyla test edilmiş hash'ler dahil.
 
 [![CI](https://github.com/YusufSizmaz/tahsilat/actions/workflows/ci.yml/badge.svg)](https://github.com/YusufSizmaz/tahsilat/actions/workflows/ci.yml)
 [![Lisans: MIT veya Apache-2.0](https://img.shields.io/badge/lisans-MIT%20%2F%20Apache--2.0-blue)](#lisans)
-[![Rust 1.88+](https://img.shields.io/badge/rust-1.88%2B-orange)](https://www.rust-lang.org)
+[![Rust 1.89+](https://img.shields.io/badge/rust-1.89%2B-orange)](https://www.rust-lang.org)
 
 [English](README.md) · Türkçe
 
@@ -20,7 +20,8 @@ Türkiye'de e-ticaret yapan her ekip aynı entegrasyonu baştan yazıyor:
 - Her sağlayıcı isteği farklı imzalıyor:
   - iyzico `random + path + body` üzerinden HMAC hesaplıyor.
   - PayTR on alanı sabit bir sırayla birleştiriyor ve bildirimde salt'ı **ikinci** sıraya koyuyor.
-  - Banka POS'ları gönderilen tüm alanları PHP'nin doğal sıralamasıyla diziyor; `|` ve `\` karakterlerini kaçışlıyor.
+  - NestPay bankaları gönderilen tüm alanları PHP'nin doğal sıralamasıyla diziyor; `|` ve `\` karakterlerini kaçışlıyor.
+  - Garanti terminal numarasını dokuz haneye tamamlayıp SHA1'in içine, onu da SHA512'nin içine koyuyor; Yapı Kredi anahtarınızın hash'inin hash'ini alıyor.
 - 3D Secure demek otomatik gönderilen formlar kurmak, bankadan dönen POST'u karşılamak ve onu **doğrulamak** demek. En sık atlanan adım da bu doğrulama.
 - Tutar bir API'de `"149.9"`, diğerinde `"149.90"`, bir başkasında `14990` olarak gönderiliyor.
 
@@ -39,12 +40,19 @@ cargo run -p tahsilat-server -- --demo
 
 ## Sağlayıcılar
 
-| Sağlayıcı | 3D Secure | İade | İptal | Sorgu | Taksit |
-|---|:-:|:-:|:-:|:-:|:-:|
-| **iyzico** | ✅ | ✅ | ✅ | ✅ | ✅ |
-| **PayTR** (Direkt API) | ✅ | ✅ | iade ile | ✅ | ✅ |
-| **NestPay / EST** (`3d`, `3d_pay`): İşbank, Halkbank, Ziraat, TEB, Şekerbank, QNB Finansbank, Anadolubank, ING, Alternatif Bank, Türkiye Finans, Akbank (eski POS) | ✅ | ✅ | ✅ | ✅ | — |
-| **Mock** (yerel, hesap gerekmez) | ✅ | ✅ | ✅ | — | ✅ |
+| Sağlayıcı | Bankalar | 3D Secure | Ortak ödeme sayfası | Ön provizyon + kapama | İade | İptal | Sorgu | Taksit |
+|---|---|:-:|:-:|:-:|:-:|:-:|:-:|:-:|
+| **iyzico** | tüm kartlar | ✅ | ✅ Checkout Form | ✅ | ✅ | ✅ | ✅ | ✅ |
+| **PayTR** | tüm kartlar | ✅ Direkt API | ✅ iFrame | — | ✅ | iade ile | ✅ | ✅ |
+| **NestPay / EST** (`3d`, `3d_pay`) | İşbank, Halkbank, Ziraat, TEB, Şekerbank, Finansbank (eski), Anadolubank, ING, Alternatif, Türkiye Finans, Akbank (eski POS) | ✅ | — | ✅ | ✅ | ✅ | ✅ | — |
+| **Garanti BBVA** (GVP, `3d`, `3d_pay`) | Garanti BBVA | ✅ | — | — | ✅ | ✅ | ✅ | — |
+| **PayFor** (`3d`, `3d_pay`, `3d_host`) | QNB; kendi adresleriyle diğer PayFor bankaları | ✅ | — | — | ✅ | ✅ | ✅ | — |
+| **InterPos** (`3d`, `3d_pay`, `3d_host`) | DenizBank | ✅ | — | — | ✅ | ✅ | ✅ | — |
+| **PosNet** | Yapı Kredi | ✅ | — | — | ✅ | ✅ | ✅ | — |
+| **PayFlex** (MPI + VPOS) | VakıfBank; Ziraat ve İşbank PayFlex ön ayarları | ✅ | — | — | ✅ | ✅ | ✅ | — |
+| **Mock** (yerel, hesap gerekmez) | — | ✅ | ✅ | ✅ | ✅ | ✅ | — | ✅ |
+
+Banka ön ayarları yalnızca adresleri verir; üye işyeri hesabınızın hangi altyapıda olduğunu bankanız söyler. Her satırın bilinen-cevap testleri var, ama yalnızca sağlayıcıların herkese açık test materyaliyle: canlıya çıkmadan önce kendi bilgilerinizle bir sandbox ödemesi deneyin (bkz. [Durum](#durum)).
 
 ## İki kullanım şekli
 
@@ -65,7 +73,7 @@ let payment = pos.complete_3ds(&Callback::from_form(&body)).await?;
 if payment.is_approved() { /* siparişi onayla */ }
 ```
 
-`Nestpay` yerine `Iyzico` ya da `Paytr` yazdığınızda kodun geri kalanı aynı kalır. Sahte bir dönüş `Error::InvalidSignature` hatası verir. Reddedilen kart ise hata **değildir**: banka gerekçesiyle birlikte `PaymentStatus::Declined` durumunda bir ödeme döner.
+`Nestpay` yerine `Garanti`, `Posnet`, `Iyzico` ya da başka bir sağlayıcı yazdığınızda kodun geri kalanı aynı kalır. Sahte bir dönüş `Error::InvalidSignature` hatası verir. Reddedilen kart ise hata **değildir**: banka gerekçesiyle birlikte `PaymentStatus::Declined` durumunda bir ödeme döner.
 
 ### 2. Her dilden kullanılabilen bir ödeme sunucusu olarak
 
@@ -84,6 +92,10 @@ curl -X POST https://odeme.example.com/v1/payments \
 
 Müşteriyi `redirect_url` adresine yönlendirin. 3D Secure bitince müşteri `success_url?order_id=…&status=approved` adresine döner, siz de `payment.approved` webhook'unu alırsınız.
 
+`card` alanını göndermezseniz müşteri kartını iyzico'nun ya da PayTR'ın kendi sayfasına girer; kart verisi sunucularınıza hiç uğramaz (PCI DSS SAQ A). `"preauth": true` eklerseniz tutar yalnızca bloke edilir; kargoya verince `POST /v1/payments/{id}/capture` ile kapatırsınız.
+
+Ödemeler ve gönderilecek webhook'lar SQLite'ta tutulur; yeniden başlatmada bir şey kaybolmaz. Dönüşü kaybolan ve `pending` kalan ödemeler sağlayıcıya otomatik olarak yeniden sorulur. `docker compose up` kalıcı bir diskle çalıştırır ([docker-compose.yml](docker-compose.yml)).
+
 📖 [API referansı](docs/api.md) · 🔏 [Webhook doğrulama](docs/webhooks.md) · ⚙️ [Örnek yapılandırma](examples/tahsilat.example.toml) · 🧭 [Tasarım notları](docs/design.md)
 
 ## Doğruluk: beklenen değerler nereden geliyor?
@@ -92,12 +104,16 @@ Bir ödeme kütüphanesi ancak hash'leri kadar güvenilirdir. Kodu kendisiyle ka
 
 | Sağlayıcı | Kaynak |
 |---|---|
-| PayTR | dev.paytr.com'daki resmi örnek kodların (PHP/Python/Node) ürettiği token'lar, `openssl` ile çapraz kontrol edildi |
+| PayTR | dev.paytr.com'daki resmi örnek kodların (PHP/Python/Node) ürettiği token'lar (Direkt API ve iFrame), `openssl` ile çapraz kontrol edildi |
 | NestPay | [mews/pos](https://github.com/mewebstudio/pos) test paketindeki sabit vektörler, buna **gerçek bir Ziraat banka dönüşü** de dahil; resmi Payten *3D Modeli ver3* dokümanındaki örnek; Asseco test ortamının kabul ettiği bir form hash'i |
-| iyzico | Resmi `iyzipay-node` SDK'sındaki `IYZWSv2` algoritması, bağımsız olarak hesaplandı; yanıt imzası alan sıraları iyzico dokümantasyonundan |
+| iyzico | Resmi `iyzipay-node` SDK'sındaki `IYZWSv2` algoritması, bağımsız olarak hesaplandı; iyzico dokümantasyonundaki yanıt imzası örneği; istek alan sıraları SDK'nın istek modellerinden |
+| Garanti | mews/pos test paketindeki vektörler, buna hash'i bankanın kendi `hashparamsval` değeriyle doğrulanan **gerçek bir Garanti 3D dönüşü** de dahil |
+| PayFor, InterPos, PosNet | mews/pos test paketindeki vektörler (Python `hashlib` ile bağımsız olarak yeniden hesaplandı), bankanın kaçışlı URL'leri olduğu gibi bırakılmış gerçek dönüşler dahil |
+
+mews/pos yalnızca davranış referansı ve test vektörü kaynağı olarak kullanıldı; oradan kod kopyalanmadı.
 
 ```
-cargo test --workspace     # 65 test; ağ ve hesap gerekmez
+cargo test --workspace --all-features     # 239 test; ağ ve hesap gerekmez
 ```
 
 ## Güvenlik
@@ -108,23 +124,27 @@ cargo test --workspace     # 65 test; ağ ve hesap gerekmez
   - Her `Debug` çıktısında maskelenir (`552879******0008`).
   - Loglanmaz ve ödeme kaydına yazılmaz.
   - Kart verisini taşıyan 3D sayfası tahmin edilemez bir token'la **tek seferlik** sunulur; açılmayan sayfa 15 dakikada silinir.
-- **Her dönüş doğrulanır:** banka `HASH`'i, PayTR bildirim hash'i ve iyzico yanıt imzaları. Karşılaştırmalar sabit zamanlıdır. Başka bir siparişe ait dönüş, bankadan provizyon istenmeden **önce** reddedilir.
+- **Her dönüş doğrulanır:** banka hash ve MAC'leri, PayTR bildirim hash'i, iyzico dönüş ve yanıt imzaları. Karşılaştırmalar sabit zamanlıdır. Başka bir siparişe ait dönüş, bankadan provizyon istenmeden **önce** reddedilir. Bankanın hash'i tutarı kapsamıyorsa (Garanti) tutar tarayıcıdan gelene güvenilmeden ikinci bir hash'le doğrulanır.
+- **Siparişinizi başkası reddettiremez.** Hiçbir şey kanıtlamayan sonuçlar (ödenmemiş bir Checkout Form token'ı, bankanın açamadığı paketler) siparişi reddetmez, `pending` bırakır.
 - **Sipariş başına tek işlem.** Dönüş, iade, iptal ve yenileme sipariş bazında kilitlenir: tekrarlanan dönüş çift çekim yapamaz, eşzamanlı iadeler fazla iade yapamaz. Sonuçlanmış bir ödeme durum sorgusuyla geri alınmaz.
 - **Yarım 3D (mdStatus 2-4) varsayılan olarak kapalıdır**, çünkü ters ibraz riski size geçer.
-- **PCI DSS:** Doğrudan kart API'lerinde kart verisi sunucunuzdan geçer ve sunucunuz PCI kapsamına girer (SAQ D).
+- **PCI DSS:** Kart alanları kendi ödeme sayfanızdaysa kart verisi sunucunuzdan geçer ve sunucunuz PCI kapsamına girer (SAQ D). **Ortak ödeme sayfası** modunda (iyzico Checkout Form, PayTR iFrame) kart sağlayıcının sayfasına girilir, siz SAQ A'da kalırsınız.
 
 ## Yol haritası
 
-- [ ] Garanti BBVA (GVP), Yapı Kredi PosNet, VakıfBank PayFlex, Param, Sipay, Akbank yeni API
-- [ ] PostgreSQL / Redis ile kalıcı depolama
-- [ ] Kart verisinin sunucuya hiç uğramadığı "hosted fields" modu
-- [ ] Ön provizyon / provizyon kapama
+- [x] Garanti BBVA, Yapı Kredi PosNet, VakıfBank PayFlex, QNB PayFor, DenizBank InterPos
+- [x] Ortak ödeme sayfası (iyzico Checkout Form, PayTR iFrame)
+- [x] Ön provizyon ve provizyon kapama (iyzico, NestPay)
+- [x] Kalıcı depolama ve kaybolmayan webhook kuyruğu (SQLite)
+- [ ] Yeni sağlayıcılar: Sipay, Param, Akbank yeni API, Kuveyt Türk, Albaraka (PosNet V1)
+- [ ] Diğer bankalar için ön provizyon; kayıtlı kart ve tekrarlayan ödeme
+- [ ] Çoklu sunucu için PostgreSQL deposu
 - [ ] Rust çekirdekten Node.js ve Python paketleri
 - [ ] Mutabakat (settlement) dışa aktarımı
 
 ## Durum
 
-**v0.1, ön sürüm.** Hash ve imza mantığı sağlayıcıların referans vektörleriyle doğrulandı ve akışlar testlerle kapsandı. Gerçek test ortamı (sandbox) denemeleri için sağlayıcıdan aldığınız bilgiler gerekir. Canlıya çıkmadan önce mutlaka bir sandbox ödemesi deneyin. Beklenmedik bir yanıt görürseniz [issue açın](https://github.com/YusufSizmaz/tahsilat/issues).
+**v0.1, ön sürüm.** Hash ve imza mantığı sağlayıcıların referans vektörleriyle doğrulandı ve akışlar testlerle kapsandı, ancak henüz hiçbir sağlayıcının gerçek test ortamında (sandbox) ödeme denenmedi; bunun için üye işyeri bilgileri gerekir. Herkese açık kaynakların netleştirmediği kararlar kodda `// UNVERIFIED:` ile işaretli (örneğin PayFlex Ziraat ve İşbank adresleri, bazı durum kodu eşlemeleri). Canlıya çıkmadan önce mutlaka bir sandbox ödemesi deneyin. Beklenmedik bir yanıt görürseniz [issue açın](https://github.com/YusufSizmaz/tahsilat/issues).
 
 ## Katkı
 

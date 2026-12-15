@@ -2,12 +2,17 @@
 //!
 //! One API for Turkish payment providers, with 3D Secure built in.
 //!
-//! | Provider | 3D Secure | Refund | Cancel | Status | Installments |
-//! |---|---|---|---|---|---|
-//! | iyzico | ✅ | ✅ | ✅ | ✅ | ✅ |
-//! | PayTR (Direct API) | ✅ | ✅ | via refund | ✅ | ✅ |
-//! | NestPay / EST (Akbank, İşbank, Halkbank, Ziraat, TEB, …) | ✅ | ✅ | ✅ | ✅ | — |
-//! | Mock (no account needed) | ✅ | ✅ | ✅ | — | ✅ |
+//! | Provider (feature) | 3D Secure | Hosted page | Pre-auth + capture | Refund | Cancel | Status | Installments |
+//! |---|---|---|---|---|---|---|---|
+//! | iyzico (`iyzico`) | ✅ | ✅ Checkout Form | ✅ | ✅ | ✅ | ✅ | ✅ |
+//! | PayTR (`paytr`) | ✅ Direct API | ✅ iFrame | — | ✅ | via refund | ✅ | ✅ |
+//! | NestPay / EST (`nestpay`): İşbank, Halkbank, Ziraat, TEB, … | ✅ | — | ✅ | ✅ | ✅ | ✅ | — |
+//! | Garanti BBVA (`garanti`) | ✅ | — | — | ✅ | ✅ | ✅ | — |
+//! | PayFor (`payfor`): QNB | ✅ | — | — | ✅ | ✅ | ✅ | — |
+//! | InterPos (`interpos`): DenizBank | ✅ | — | — | ✅ | ✅ | ✅ | — |
+//! | PosNet (`posnet`): Yapı Kredi | ✅ | — | — | ✅ | ✅ | ✅ | — |
+//! | PayFlex (`payflex`): VakıfBank | ✅ | — | — | ✅ | ✅ | ✅ | — |
+//! | Mock (`mock`, no account needed) | ✅ | ✅ | ✅ | ✅ | ✅ | — | ✅ |
 //!
 //! ```no_run
 //! # #[cfg(feature = "iyzico")]

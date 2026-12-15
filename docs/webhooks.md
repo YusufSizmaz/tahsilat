@@ -16,13 +16,18 @@ When a payment changes state, tahsilat POSTs a JSON event to `[webhook].url`:
 | `type` | When |
 |---|---|
 | `payment.approved` | the money was taken |
+| `payment.authorized` | a pre-authorization succeeded: the amount is held, capture it with `/capture` |
+| `payment.captured` | a held amount was captured (`data.captured_amount`); the payment is now `approved` |
 | `payment.declined` | 3D Secure failed or the bank declined |
 | `payment.refunded` | a refund succeeded (partial or full; see `data.status` and `data.refunded_amount`) |
 | `payment.cancelled` | a void succeeded |
 
 ## Delivery
 
-- Answer with any `2xx` within 10 seconds. Anything else is retried after 1 s, 5 s, 25 s, 2 min and 10 min.
+- Answer with any `2xx` within 10 seconds. Anything else is retried after 1 s, 5 s, 25 s, 2 min, 10 min and 1 h, then the event is marked `failed`. See `GET /v1/payments/{order_id}/events`, and resend with `POST /v1/events/{event_id}/resend`.
+- Events are written in the same database transaction as the payment change, so a crash or restart never loses one: delivery resumes when the server is back (with `database` configured).
+- `data.metadata` carries whatever you attached when creating the payment.
+- With PayTR's iFrame a shopper can fail with one card and succeed with another, so a `payment.declined` can be followed by `payment.approved` for the same order. A success is never followed by a decline.
 - Deliveries can arrive more than once and out of order. De-duplicate on `id` (also sent as the `Tahsilat-Event-Id` header), and use `data.status` and `data.updated_at` rather than the event order.
 
 ## Verifying the signature
