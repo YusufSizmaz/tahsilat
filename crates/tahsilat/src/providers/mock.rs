@@ -49,7 +49,10 @@ impl Mock {
             )
         };
         let buttons = if req.card.number == DECLINED_CARD {
-            format!("<p class=\"warn\">Bu kart test için her zaman reddedilir.</p>{}", form("declined", "Devam et", "no"))
+            format!(
+                "<p class=\"warn\">Bu kart test için her zaman reddedilir.</p>{}",
+                form("declined", "Devam et", "no")
+            )
         } else {
             format!("{}{}", form("approved", "Onayla", "ok"), form("declined", "Reddet", "no"))
         };
@@ -98,17 +101,30 @@ impl Gateway for Mock {
             provider_payment_id: Some(format!("mock_{order_id}")),
             auth_code: approved.then(|| "123456".into()),
             host_reference: approved.then(|| format!("RRN{}", &cb.fields["signature"][..9]).to_uppercase()),
-            decline: (!approved).then(|| Decline { code: Some("51".into()), message: Some("Insufficient funds (mock)".into()) }),
+            decline: (!approved)
+                .then(|| Decline { code: Some("51".into()), message: Some("Insufficient funds (mock)".into()) }),
             raw: serde_json::to_value(&cb.fields).unwrap_or_default(),
         })
     }
 
     async fn refund(&self, req: &RefundRequest) -> Result<OperationResult> {
-        Ok(OperationResult { success: true, order_id: req.order_id.clone(), reference: Some(format!("mock_refund_{}", req.order_id)), decline: None, raw: serde_json::Value::Null })
+        Ok(OperationResult {
+            success: true,
+            order_id: req.order_id.clone(),
+            reference: Some(format!("mock_refund_{}", req.order_id)),
+            decline: None,
+            raw: serde_json::Value::Null,
+        })
     }
 
     async fn cancel(&self, req: &CancelRequest) -> Result<OperationResult> {
-        Ok(OperationResult { success: true, order_id: req.order_id.clone(), reference: Some(format!("mock_cancel_{}", req.order_id)), decline: None, raw: serde_json::Value::Null })
+        Ok(OperationResult {
+            success: true,
+            order_id: req.order_id.clone(),
+            reference: Some(format!("mock_cancel_{}", req.order_id)),
+            decline: None,
+            raw: serde_json::Value::Null,
+        })
     }
 
     async fn status(&self, _req: &StatusRequest) -> Result<Payment> {
@@ -126,7 +142,12 @@ impl Gateway for Mock {
                 InstallmentOption { count, monthly, total }
             })
             .collect();
-        Ok(InstallmentInfo { bank_name: Some("Mock Bank".into()), card_family: Some("Mock".into()), card_type: Some("CREDIT_CARD".into()), options })
+        Ok(InstallmentInfo {
+            bank_name: Some("Mock Bank".into()),
+            card_family: Some("Mock".into()),
+            card_type: Some("CREDIT_CARD".into()),
+            options,
+        })
     }
 }
 

@@ -28,7 +28,11 @@ pub struct IyzicoConfig {
 
 impl std::fmt::Debug for IyzicoConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("IyzicoConfig").field("api_key", &self.api_key).field("secret_key", &"***").field("base_url", &self.base_url).finish()
+        f.debug_struct("IyzicoConfig")
+            .field("api_key", &self.api_key)
+            .field("secret_key", &"***")
+            .field("base_url", &self.base_url)
+            .finish()
     }
 }
 
@@ -83,7 +87,8 @@ impl Iyzico {
             .await?;
         let status = response.status();
         let text = response.text().await?;
-        serde_json::from_str(&text).map_err(|_| Error::Protocol(format!("iyzico returned HTTP {status} with a non-JSON body")))
+        serde_json::from_str(&text)
+            .map_err(|_| Error::Protocol(format!("iyzico returned HTTP {status} with a non-JSON body")))
     }
 
     /// Checks iyzico's `signature` field over `fields` (in iyzico's documented order).
@@ -91,7 +96,8 @@ impl Iyzico {
         let Some(signature) = response.get("signature").and_then(Value::as_str) else {
             return Err(Error::InvalidSignature("iyzico response has no signature"));
         };
-        let values: Vec<String> = fields.iter().map(|f| signature_value(response.get(*f), PRICE_FIELDS.contains(f))).collect();
+        let values: Vec<String> =
+            fields.iter().map(|f| signature_value(response.get(*f), PRICE_FIELDS.contains(f))).collect();
         let expected = hmac_sha256_hex(&self.config.secret_key, &values.join(":"));
         if ct_eq(&expected, signature) {
             Ok(())
@@ -341,9 +347,11 @@ fn build_init_body(req: &PaymentRequest) -> InitBody<'_> {
 }
 
 fn payment_from(v: &Value, fallback_order_id: &str) -> Payment {
-    let approved = is_success(v) && v.get("paymentStatus").and_then(Value::as_str).map_or(true, |s| s == "SUCCESS");
+    let approved = is_success(v) && v.get("paymentStatus").and_then(Value::as_str).is_none_or(|s| s == "SUCCESS");
     Payment {
-        order_id: str_field(v, "basketId").or_else(|| str_field(v, "conversationId")).unwrap_or_else(|| fallback_order_id.to_string()),
+        order_id: str_field(v, "basketId")
+            .or_else(|| str_field(v, "conversationId"))
+            .unwrap_or_else(|| fallback_order_id.to_string()),
         status: if approved { PaymentStatus::Approved } else { PaymentStatus::Declined },
         amount: amount_field(v, "paidPrice"),
         currency: str_field(v, "currency").and_then(|c| Currency::from_code(&c)),
@@ -371,7 +379,11 @@ impl Gateway for Iyzico {
             .and_then(|c| b64_decode(&c))
             .and_then(|bytes| String::from_utf8(bytes).ok())
             .ok_or_else(|| Error::Protocol("iyzico response has no threeDSHtmlContent".into()))?;
-        Ok(ThreeDsSession { order_id: req.order_id.clone(), provider_payment_id: str_field(&v, "paymentId"), next_action: NextAction::Html { html } })
+        Ok(ThreeDsSession {
+            order_id: req.order_id.clone(),
+            provider_payment_id: str_field(&v, "paymentId"),
+            next_action: NextAction::Html { html },
+        })
     }
 
     async fn complete_3ds(&self, cb: &Callback) -> Result<Payment> {
@@ -389,11 +401,19 @@ impl Gateway for Iyzico {
                 provider_payment_id: Some(payment_id.to_string()),
                 auth_code: None,
                 host_reference: None,
-                decline: Some(Decline { code: Some(format!("mdStatus={md_status}")), message: Some(md_status_message(md_status).into()) }),
+                decline: Some(Decline {
+                    code: Some(format!("mdStatus={md_status}")),
+                    message: Some(md_status_message(md_status).into()),
+                }),
                 raw: serde_json::to_value(&cb.fields).unwrap_or_default(),
             });
         }
-        let body = AuthBody { locale: "tr", conversation_id: order_id, payment_id, conversation_data: cb.get("conversationData").filter(|s| !s.is_empty()) };
+        let body = AuthBody {
+            locale: "tr",
+            conversation_id: order_id,
+            payment_id,
+            conversation_data: cb.get("conversationData").filter(|s| !s.is_empty()),
+        };
         let v = self.post("/payment/3dsecure/auth", &body).await?;
         if is_success(&v) {
             self.verify(&v, &["paymentId", "currency", "basketId", "conversationId", "paidPrice", "price"])?;
@@ -402,7 +422,10 @@ impl Gateway for Iyzico {
     }
 
     async fn refund(&self, req: &RefundRequest) -> Result<OperationResult> {
-        let payment_id = req.provider_payment_id.as_deref().ok_or_else(|| Error::Validation("iyzico refunds need provider_payment_id".into()))?;
+        let payment_id = req
+            .provider_payment_id
+            .as_deref()
+            .ok_or_else(|| Error::Validation("iyzico refunds need provider_payment_id".into()))?;
         let body = RefundBody {
             locale: "tr",
             conversation_id: &req.order_id,
@@ -422,8 +445,16 @@ impl Gateway for Iyzico {
     }
 
     async fn cancel(&self, req: &CancelRequest) -> Result<OperationResult> {
-        let payment_id = req.provider_payment_id.as_deref().ok_or_else(|| Error::Validation("iyzico cancels need provider_payment_id".into()))?;
-        let body = CancelBody { locale: "tr", conversation_id: &req.order_id, payment_id, ip: req.ip.as_deref().unwrap_or(DEFAULT_IP) };
+        let payment_id = req
+            .provider_payment_id
+            .as_deref()
+            .ok_or_else(|| Error::Validation("iyzico cancels need provider_payment_id".into()))?;
+        let body = CancelBody {
+            locale: "tr",
+            conversation_id: &req.order_id,
+            payment_id,
+            ip: req.ip.as_deref().unwrap_or(DEFAULT_IP),
+        };
         let v = self.post("/payment/cancel", &body).await?;
         Ok(OperationResult {
             success: is_success(&v),
@@ -435,7 +466,12 @@ impl Gateway for Iyzico {
     }
 
     async fn status(&self, req: &StatusRequest) -> Result<Payment> {
-        let body = DetailBody { locale: "tr", conversation_id: &req.order_id, payment_id: req.provider_payment_id.as_deref(), payment_conversation_id: &req.order_id };
+        let body = DetailBody {
+            locale: "tr",
+            conversation_id: &req.order_id,
+            payment_id: req.provider_payment_id.as_deref(),
+            payment_conversation_id: &req.order_id,
+        };
         let v = self.post("/payment/detail", &body).await?;
         ensure_success(&v)?;
         self.verify(&v, &["paymentId", "currency", "basketId", "conversationId", "paidPrice", "price"])?;
@@ -451,8 +487,17 @@ impl Gateway for Iyzico {
     }
 
     async fn installments(&self, q: &InstallmentQuery) -> Result<InstallmentInfo> {
-        let bin = q.bin.get(..6).filter(|b| b.bytes().all(|c| c.is_ascii_digit())).ok_or_else(|| Error::Validation("bin must be at least 6 digits".into()))?;
-        let body = InstallmentBody { locale: "tr", conversation_id: format!("inst-{bin}"), bin_number: bin, price: q.amount.to_compact_string() };
+        let bin = q
+            .bin
+            .get(..6)
+            .filter(|b| b.bytes().all(|c| c.is_ascii_digit()))
+            .ok_or_else(|| Error::Validation("bin must be at least 6 digits".into()))?;
+        let body = InstallmentBody {
+            locale: "tr",
+            conversation_id: format!("inst-{bin}"),
+            bin_number: bin,
+            price: q.amount.to_compact_string(),
+        };
         let v = self.post("/payment/iyzipos/installment", &body).await?;
         ensure_success(&v)?;
         let detail = v
@@ -529,8 +574,25 @@ mod tests {
     fn init_body_field_order_matches_sdk() {
         let req = crate::testing::sample_request("https://shop.example/cb");
         let json = serde_json::to_string(&build_init_body(&req)).unwrap();
-        let keys = ["\"locale\"", "\"conversationId\"", "\"price\"", "\"paidPrice\"", "\"installment\"", "\"paymentChannel\"", "\"basketId\"", "\"paymentGroup\"", "\"paymentCard\"", "\"buyer\"", "\"shippingAddress\"", "\"billingAddress\"", "\"basketItems\"", "\"currency\"", "\"callbackUrl\""];
-        let positions: Vec<usize> = keys.iter().map(|k| json.find(k).unwrap_or_else(|| panic!("missing {k}"))).collect();
+        let keys = [
+            "\"locale\"",
+            "\"conversationId\"",
+            "\"price\"",
+            "\"paidPrice\"",
+            "\"installment\"",
+            "\"paymentChannel\"",
+            "\"basketId\"",
+            "\"paymentGroup\"",
+            "\"paymentCard\"",
+            "\"buyer\"",
+            "\"shippingAddress\"",
+            "\"billingAddress\"",
+            "\"basketItems\"",
+            "\"currency\"",
+            "\"callbackUrl\"",
+        ];
+        let positions: Vec<usize> =
+            keys.iter().map(|k| json.find(k).unwrap_or_else(|| panic!("missing {k}"))).collect();
         assert!(positions.windows(2).all(|w| w[0] < w[1]), "{json}");
         assert!(json.contains("\"price\":\"149.9\""));
     }

@@ -22,7 +22,9 @@ mod paytr {
     #[test]
     fn direct_api_token() {
         let p = client();
-        let t = |inst, test_mode| p.direct_token("85.34.78.112", "ORDER123", "test@example.com", "100.99", "card", inst, "TL", test_mode, "0");
+        let t = |inst, test_mode| {
+            p.direct_token("85.34.78.112", "ORDER123", "test@example.com", "100.99", "card", inst, "TL", test_mode, "0")
+        };
         assert_eq!(t("0", "1"), "cN2IXAD7h9GOTyJt/3FQj3iprgvgWU/w7OHFccJQCSs=");
         assert_eq!(t("6", "0"), "1RvQB+2muu4Ibn36Kn/tDkU01YQc159BLXdldTdcTqc=");
         assert_eq!(t("", "1"), "YWg58gkGMaFcih8ggzK0Nr9mBiQo3bpk9yOXEmjs9Qs=");
@@ -73,7 +75,10 @@ mod nestpay {
             ver3_plaintext(f, "123456"),
             "100.25|190100000|949|test@test.com|https://domain.com/fail_url|siparis veren|ver3|Auth|tr|order222|https://domain.com/success|rand|3d_pay||123456"
         );
-        assert_eq!(ver3_hash(f, "123456"), "/uPxhEKWCEGi3NsDOOQ4u8Hu5g71v5GWspOid70WehTWEz97PqxG3IN1Jv5jsbOXOw3Z3Rr/0UtywzEgbqFfdA==");
+        assert_eq!(
+            ver3_hash(f, "123456"),
+            "/uPxhEKWCEGi3NsDOOQ4u8Hu5g71v5GWspOid70WehTWEz97PqxG3IN1Jv5jsbOXOw3Z3Rr/0UtywzEgbqFfdA=="
+        );
     }
 
     /// mews/pos `AssecoPosCryptTest::testCreate3DHashFor3DSecure`
@@ -93,7 +98,10 @@ mod nestpay {
             ("islemtipi", "Auth"),
             ("taksit", ""),
         ];
-        assert_eq!(ver3_hash(f, "123456"), "4aUsG5hqlIFLc9s8PKc5rWb2OLhmxDDewNgKa2XrwoYCIxlyVq8Fjl4IVaZzoqL983CfTseicmnTA0PjZr74xg==");
+        assert_eq!(
+            ver3_hash(f, "123456"),
+            "4aUsG5hqlIFLc9s8PKc5rWb2OLhmxDDewNgKa2XrwoYCIxlyVq8Fjl4IVaZzoqL983CfTseicmnTA0PjZr74xg=="
+        );
     }
 
     /// mews/pos `AssecoPosRequestDataMapperTest` `without_card` form.
@@ -113,7 +121,10 @@ mod nestpay {
             ("TranType", "Auth"),
             ("hashAlgorithm", "ver3"),
         ];
-        assert_eq!(ver3_hash(f, "123456"), "7tt3i3SMhzR3jYjCMwNrolSn7ksY7eKz2kVsqt/nUGK6XNw9/dMMZPVqHK9pQROGEIW3PJWut6v1Xv6ZDtnuSA==");
+        assert_eq!(
+            ver3_hash(f, "123456"),
+            "7tt3i3SMhzR3jYjCMwNrolSn7ksY7eKz2kVsqt/nUGK6XNw9/dMMZPVqHK9pQROGEIW3PJWut6v1Xv6ZDtnuSA=="
+        );
     }
 
     /// Plaintext example from the official Payten guide "Entegrasyon Dokümanı – 3D Modeli" (ver3, v1.3).
@@ -208,7 +219,9 @@ mod nestpay {
 
     fn ziraat_3d_pay() -> Nestpay {
         use tahsilat::providers::nestpay::StoreType;
-        Nestpay::new(NestpayConfig::new(Bank::Ziraat, "190200000", "123456", "api", "secret").store_type(StoreType::ThreeDPay))
+        Nestpay::new(
+            NestpayConfig::new(Bank::Ziraat, "190200000", "123456", "api", "secret").store_type(StoreType::ThreeDPay),
+        )
     }
 
     #[tokio::test]
@@ -255,7 +268,10 @@ mod nestpay {
             ("Ecom_Payment_Card_ExpDate_Year", "30"),
             ("cv2", "000"),
         ];
-        assert_eq!(ver3_hash(f, "TRPS0200"), "DHngGz67u86R6Fgw+4w+nw4lhQVPWAcTQDzd9gDqI3ldMvN53IoUYlYV4An1kz6ke0Z4ECL668GnNjHCSw3cUg==");
+        assert_eq!(
+            ver3_hash(f, "TRPS0200"),
+            "DHngGz67u86R6Fgw+4w+nw4lhQVPWAcTQDzd9gDqI3ldMvN53IoUYlYV4An1kz6ke0Z4ECL668GnNjHCSw3cUg=="
+        );
     }
 
     #[test]
@@ -281,13 +297,29 @@ mod nestpay {
             ver3_plaintext(f, "TRPS|0200\\"),
             "1.01|700655000200|840|https://example.com/fail|ver3|en|A\\|B\\\\C|https://example.com/ok?a=1\\|2|abc|3d||PreAuth|TRPS\\|0200\\\\"
         );
-        assert_eq!(ver3_hash(f, "TRPS|0200\\"), "3b2IKlWkJtqmS8dnhtMMLIkfkWpTVj/Gkwc6pxg224F2zw55XKUqekT9sSkWIRaRFQtYwxqZstGkaURw6mmWkw==");
+        assert_eq!(
+            ver3_hash(f, "TRPS|0200\\"),
+            "3b2IKlWkJtqmS8dnhtMMLIkfkWpTVj/Gkwc6pxg224F2zw55XKUqekT9sSkWIRaRFQtYwxqZstGkaURw6mmWkw=="
+        );
     }
 
     #[test]
     fn php_natural_sort_edge_cases() {
-        let f = [("a_b", "1"), ("aB", "2"), ("ab", "3"), ("AC", "4"), ("x10", "5"), ("x9", "6"), ("x09", "7"), ("Z", "8"), ("z_", "9")];
-        assert_eq!(ver3_hash(f, "TRPS0200"), "8M4usv5m/gP2/jGB4k1qXVa6IF66cSsLypCNrbQB+Jna46xQWqgLbBd/4+xyTXApc9MHs+4svV73twipU6t5lQ==");
+        let f = [
+            ("a_b", "1"),
+            ("aB", "2"),
+            ("ab", "3"),
+            ("AC", "4"),
+            ("x10", "5"),
+            ("x9", "6"),
+            ("x09", "7"),
+            ("Z", "8"),
+            ("z_", "9"),
+        ];
+        assert_eq!(
+            ver3_hash(f, "TRPS0200"),
+            "8M4usv5m/gP2/jGB4k1qXVa6IF66cSsLypCNrbQB+Jna46xQWqgLbBd/4+xyTXApc9MHs+4svV73twipU6t5lQ=="
+        );
     }
 }
 

@@ -1,0 +1,53 @@
+# tahsilat-server configuration.
+# Copy to tahsilat.toml and fill in. `${NAME}` is replaced with the environment
+# variable NAME, so secrets never have to live in this file.
+
+listen = "0.0.0.0:8080"
+
+# The address shoppers' browsers and providers use to reach this server.
+# Banks POST the 3D Secure result to {public_url}/v1/callback/...
+public_url = "https://pay.example.com"
+
+# Bearer tokens your backend uses to call the /v1 API (at least 16 characters).
+api_keys = ["${TAHSILAT_API_KEY}"]
+
+# Signed events: payment.approved, payment.declined, payment.refunded, payment.cancelled.
+[webhook]
+url = "https://shop.example.com/webhooks/tahsilat"
+secret = "${TAHSILAT_WEBHOOK_SECRET}"
+
+# Each [providers.<name>] block is one account. The name is what you pass as
+# "provider" when creating a payment, so you can run several banks side by side.
+
+[providers.iyzico]
+type = "iyzico"
+api_key = "${IYZICO_API_KEY}"
+secret_key = "${IYZICO_SECRET_KEY}"
+sandbox = true
+
+# PayTR Direct API. Set the "Bildirim URL" in the PayTR panel to
+# {public_url}/v1/notify/paytr
+[providers.paytr]
+type = "paytr"
+merchant_id = "${PAYTR_MERCHANT_ID}"
+merchant_key = "${PAYTR_MERCHANT_KEY}"
+merchant_salt = "${PAYTR_MERCHANT_SALT}"
+test_mode = true
+
+# NestPay / EST bank virtual POS. bank = isbank | halkbank | ziraat | teb |
+# sekerbank | finansbank | anadolubank | ing | alternatif | turkiyefinans |
+# akbank-legacy | asseco-test, or leave it out and set gate_url + api_url.
+[providers.isbank]
+type = "nestpay"
+bank = "asseco-test"
+client_id = "700655000200"      # Asseco's public test merchant
+store_key = "TRPS0200"
+api_user = "ISBANKAPI"
+api_password = "ISBANK07"
+store_type = "3d"               # or "3d_pay"
+allow_half_3d = false
+
+# A provider that needs no account: shows its own approve/decline page.
+[providers.mock]
+type = "mock"
+secret = "change-me"

@@ -22,7 +22,13 @@ pub struct Card {
 }
 
 impl Card {
-    pub fn new(holder_name: impl Into<String>, number: impl Into<String>, expiry_month: u8, expiry_year: u16, cvv: impl Into<String>) -> Self {
+    pub fn new(
+        holder_name: impl Into<String>,
+        number: impl Into<String>,
+        expiry_month: u8,
+        expiry_year: u16,
+        cvv: impl Into<String>,
+    ) -> Self {
         let number: String = number.into().chars().filter(|c| !c.is_whitespace() && *c != '-').collect();
         Card { holder_name: holder_name.into(), number, expiry_month, expiry_year, cvv: cvv.into() }
     }
@@ -103,7 +109,7 @@ pub fn luhn_valid(digits: &str) -> bool {
         }
         sum += d;
     }
-    sum % 10 == 0
+    sum.is_multiple_of(10)
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -286,7 +292,11 @@ impl HtmlForm {
     pub fn to_auto_submit_html(&self) -> String {
         let mut inputs = String::new();
         for (k, v) in &self.fields {
-            inputs.push_str(&format!("<input type=\"hidden\" name=\"{}\" value=\"{}\">\n", html_escape(k), html_escape(v)));
+            inputs.push_str(&format!(
+                "<input type=\"hidden\" name=\"{}\" value=\"{}\">\n",
+                html_escape(k),
+                html_escape(v)
+            ));
         }
         format!(
             "<!DOCTYPE html>\n<html><head><meta charset=\"utf-8\"><title>3D Secure</title></head>\
@@ -505,7 +515,8 @@ mod tests {
 
     #[test]
     fn form_html_escapes() {
-        let form = HtmlForm { action: "https://bank/x?a=1&b=2".into(), fields: vec![("n".into(), "\"><script>".into())] };
+        let form =
+            HtmlForm { action: "https://bank/x?a=1&b=2".into(), fields: vec![("n".into(), "\"><script>".into())] };
         let html = form.to_auto_submit_html();
         assert!(html.contains("a=1&amp;b=2"));
         assert!(html.contains("&quot;&gt;&lt;script&gt;"));

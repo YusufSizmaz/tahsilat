@@ -29,6 +29,7 @@ pub enum Error {
 }
 
 impl Error {
+    #[cfg_attr(not(any(feature = "iyzico", feature = "paytr", feature = "nestpay")), allow(dead_code))]
     pub(crate) fn provider(code: impl fmt::Display, message: impl fmt::Display) -> Self {
         Error::Provider { code: code.to_string(), message: message.to_string() }
     }

@@ -10,9 +10,10 @@
 //! | Mock (no account needed) | ✅ | ✅ | ✅ | — | ✅ |
 //!
 //! ```no_run
+//! # #[cfg(feature = "iyzico")]
+//! # async fn run(req: tahsilat::PaymentRequest) -> tahsilat::Result<()> {
 //! use tahsilat::{providers::iyzico::{Iyzico, IyzicoConfig}, Gateway};
 //!
-//! # async fn run(req: tahsilat::PaymentRequest) -> tahsilat::Result<()> {
 //! let gateway = Iyzico::new(IyzicoConfig::sandbox("api-key", "secret-key"));
 //! let session = gateway.start_3ds(&req).await?;
 //! // send session.next_action.to_html() to the shopper's browser

@@ -54,15 +54,28 @@ impl Bank {
         match self {
             Bank::AssecoTest => (TEST_GATE_URL, TEST_API_URL),
             Bank::Isbank => ("https://sanalpos.isbank.com.tr/fim/est3Dgate", "https://sanalpos.isbank.com.tr/fim/api"),
-            Bank::Halkbank => ("https://sanalpos.halkbank.com.tr/fim/est3dgate", "https://sanalpos.halkbank.com.tr/fim/api"),
-            Bank::Ziraat => ("https://sanalpos2.ziraatbank.com.tr/fim/est3Dgate", "https://sanalpos2.ziraatbank.com.tr/fim/api"),
+            Bank::Halkbank => {
+                ("https://sanalpos.halkbank.com.tr/fim/est3dgate", "https://sanalpos.halkbank.com.tr/fim/api")
+            }
+            Bank::Ziraat => {
+                ("https://sanalpos2.ziraatbank.com.tr/fim/est3Dgate", "https://sanalpos2.ziraatbank.com.tr/fim/api")
+            }
             Bank::Teb => ("https://sanalpos.teb.com.tr/fim/est3Dgate", "https://sanalpos.teb.com.tr/fim/api"),
-            Bank::Sekerbank => ("https://sanalpos.sekerbank.com.tr/fim/est3Dgate", "https://sanalpos.sekerbank.com.tr/fim/api"),
+            Bank::Sekerbank => {
+                ("https://sanalpos.sekerbank.com.tr/fim/est3Dgate", "https://sanalpos.sekerbank.com.tr/fim/api")
+            }
             Bank::Finansbank => ("https://www.fbwebpos.com/fim/est3dgate", "https://www.fbwebpos.com/fim/api"),
-            Bank::Anadolubank => ("https://anadolusanalpos.est.com.tr/fim/est3Dgate", "https://anadolusanalpos.est.com.tr/fim/api"),
+            Bank::Anadolubank => {
+                ("https://anadolusanalpos.est.com.tr/fim/est3Dgate", "https://anadolusanalpos.est.com.tr/fim/api")
+            }
             Bank::Ing => ("https://sanalpos.ingbank.com.tr/fim/est3Dgate", "https://sanalpos.ingbank.com.tr/fim/api"),
-            Bank::Alternatif => ("https://sanalpos.alternatifbank.com.tr/fim/est3Dgate", "https://sanalpos.alternatifbank.com.tr/fim/api"),
-            Bank::TurkiyeFinans => ("https://sanalpos.turkiyefinans.com.tr/fim/est3Dgate", "https://sanalpos.turkiyefinans.com.tr/fim/api"),
+            Bank::Alternatif => (
+                "https://sanalpos.alternatifbank.com.tr/fim/est3Dgate",
+                "https://sanalpos.alternatifbank.com.tr/fim/api",
+            ),
+            Bank::TurkiyeFinans => {
+                ("https://sanalpos.turkiyefinans.com.tr/fim/est3Dgate", "https://sanalpos.turkiyefinans.com.tr/fim/api")
+            }
             Bank::AkbankLegacy => ("https://www.sanalakpos.com/fim/est3Dgate", "https://www.sanalakpos.com/fim/api"),
         }
     }
@@ -135,7 +148,13 @@ impl std::fmt::Debug for NestpayConfig {
 }
 
 impl NestpayConfig {
-    pub fn new(bank: Bank, client_id: impl Into<String>, store_key: impl Into<String>, api_user: impl Into<String>, api_password: impl Into<String>) -> Self {
+    pub fn new(
+        bank: Bank,
+        client_id: impl Into<String>,
+        store_key: impl Into<String>,
+        api_user: impl Into<String>,
+        api_password: impl Into<String>,
+    ) -> Self {
         let (gate, api) = bank.urls();
         NestpayConfig {
             client_id: client_id.into(),
@@ -173,7 +192,8 @@ const EXCLUDED: &[&str] = &["hash", "encoding", "nationalidno"];
 
 /// The ver3 plaintext, exposed for debugging "Guvenlik Kodu hatali" errors.
 pub fn ver3_plaintext<'a>(fields: impl IntoIterator<Item = (&'a str, &'a str)>, store_key: &str) -> String {
-    let mut pairs: Vec<(&str, &str)> = fields.into_iter().filter(|(k, _)| !EXCLUDED.contains(&k.to_ascii_lowercase().as_str())).collect();
+    let mut pairs: Vec<(&str, &str)> =
+        fields.into_iter().filter(|(k, _)| !EXCLUDED.contains(&k.to_ascii_lowercase().as_str())).collect();
     // `sort_by` is stable, like PHP 8's sort.
     pairs.sort_by(|a, b| php_strnatcasecmp(a.0.as_bytes(), b.0.as_bytes()));
     let escape = |v: &str| v.replace('\\', "\\\\").replace('|', "\\|");
@@ -381,7 +401,9 @@ impl Cc5Response {
             return Some(v);
         }
         let blob = self.0.get("Extra/ORDERSTATUS")?;
-        blob.split('\t').find_map(|pair| pair.split_once(':').filter(|(k, _)| k.trim() == key).map(|(_, v)| v.trim().to_string())).filter(|v| !v.is_empty())
+        blob.split('\t')
+            .find_map(|pair| pair.split_once(':').filter(|(k, _)| k.trim() == key).map(|(_, v)| v.trim().to_string()))
+            .filter(|v| !v.is_empty())
     }
 }
 
@@ -429,7 +451,8 @@ impl Nestpay {
 
     /// Checks the `HASH` the bank put on a callback.
     pub fn verify_callback(&self, cb: &Callback) -> Result<()> {
-        let received = cb.get("HASH").or_else(|| cb.get("hash")).ok_or(Error::InvalidSignature("callback has no HASH"))?;
+        let received =
+            cb.get("HASH").or_else(|| cb.get("hash")).ok_or(Error::InvalidSignature("callback has no HASH"))?;
         if cb.get("hashAlgorithm").is_some_and(|a| a != "ver3") {
             return Err(Error::InvalidSignature("callback is not hashed with ver3"));
         }
@@ -480,7 +503,11 @@ impl Gateway for Nestpay {
     }
 
     async fn start_3ds(&self, req: &PaymentRequest) -> Result<ThreeDsSession> {
-        Ok(ThreeDsSession { order_id: req.order_id.clone(), provider_payment_id: None, next_action: NextAction::Form { form: self.form(req)? } })
+        Ok(ThreeDsSession {
+            order_id: req.order_id.clone(),
+            provider_payment_id: None,
+            next_action: NextAction::Form { form: self.form(req)? },
+        })
     }
 
     async fn complete_3ds(&self, cb: &Callback) -> Result<Payment> {
@@ -505,7 +532,11 @@ impl Gateway for Nestpay {
         };
 
         if !self.md_status_ok(md_status) {
-            let message = cb.get("mdErrorMsg").or_else(|| cb.get("ErrMsg")).map(Into::into).or_else(|| Some(md_status_message(md_status).into()));
+            let message = cb
+                .get("mdErrorMsg")
+                .or_else(|| cb.get("ErrMsg"))
+                .map(Into::into)
+                .or_else(|| Some(md_status_message(md_status).into()));
             return Ok(declined(Some(format!("mdStatus={md_status}")), message));
         }
 
@@ -563,15 +594,33 @@ impl Gateway for Nestpay {
     }
 
     async fn refund(&self, req: &RefundRequest) -> Result<OperationResult> {
-        let body = [tag("Type", "Credit"), tag("OrderId", &req.order_id), tag("Total", &req.amount.to_decimal_string()), tag("Currency", req.currency.iso_numeric())].concat();
+        let body = [
+            tag("Type", "Credit"),
+            tag("OrderId", &req.order_id),
+            tag("Total", &req.amount.to_decimal_string()),
+            tag("Currency", req.currency.iso_numeric()),
+        ]
+        .concat();
         let r = self.call(&body).await?;
-        Ok(OperationResult { success: r.approved(), order_id: req.order_id.clone(), reference: r.get("TransId"), decline: (!r.approved()).then(|| r.decline()), raw: r.raw() })
+        Ok(OperationResult {
+            success: r.approved(),
+            order_id: req.order_id.clone(),
+            reference: r.get("TransId"),
+            decline: (!r.approved()).then(|| r.decline()),
+            raw: r.raw(),
+        })
     }
 
     async fn cancel(&self, req: &CancelRequest) -> Result<OperationResult> {
         let body = [tag("Type", "Void"), tag("OrderId", &req.order_id)].concat();
         let r = self.call(&body).await?;
-        Ok(OperationResult { success: r.approved(), order_id: req.order_id.clone(), reference: r.get("TransId"), decline: (!r.approved()).then(|| r.decline()), raw: r.raw() })
+        Ok(OperationResult {
+            success: r.approved(),
+            order_id: req.order_id.clone(),
+            reference: r.get("TransId"),
+            decline: (!r.approved()).then(|| r.decline()),
+            raw: r.raw(),
+        })
     }
 
     async fn status(&self, req: &StatusRequest) -> Result<Payment> {
@@ -579,7 +628,10 @@ impl Gateway for Nestpay {
         let r = self.call(&body).await?;
         if !r.approved() {
             let d = r.decline();
-            return Err(Error::provider(d.code.unwrap_or_default(), d.message.unwrap_or_else(|| "order not found".into())));
+            return Err(Error::provider(
+                d.code.unwrap_or_default(),
+                d.message.unwrap_or_else(|| "order not found".into()),
+            ));
         }
         let status = match r.order_status("TRANS_STAT").as_deref() {
             Some("A" | "C" | "S") => match r.order_status("CHARGE_TYPE_CD").as_deref() {
@@ -608,7 +660,13 @@ impl Gateway for Nestpay {
 
 fn callback_raw(cb: &Callback) -> serde_json::Value {
     // Banks do not echo the PAN, but drop anything card-like just in case.
-    let safe: std::collections::BTreeMap<&String, &String> = cb.fields.iter().filter(|(k, _)| !matches!(k.as_str(), "pan" | "cv2" | "Ecom_Payment_Card_ExpDate_Month" | "Ecom_Payment_Card_ExpDate_Year")).collect();
+    let safe: std::collections::BTreeMap<&String, &String> = cb
+        .fields
+        .iter()
+        .filter(|(k, _)| {
+            !matches!(k.as_str(), "pan" | "cv2" | "Ecom_Payment_Card_ExpDate_Month" | "Ecom_Payment_Card_ExpDate_Year")
+        })
+        .collect();
     serde_json::to_value(safe).unwrap_or_default()
 }
 
@@ -659,7 +717,10 @@ mod tests {
     #[test]
     fn reads_tab_separated_order_status() {
         let mut m = HashMap::new();
-        m.insert("Extra/ORDERSTATUS".to_string(), "ORD_ID:X1\tTRANS_STAT:C\tORIG_TRANS_AMT:101\tAUTH_CODE:".to_string());
+        m.insert(
+            "Extra/ORDERSTATUS".to_string(),
+            "ORD_ID:X1\tTRANS_STAT:C\tORIG_TRANS_AMT:101\tAUTH_CODE:".to_string(),
+        );
         let r = Cc5Response(m);
         assert_eq!(r.order_status("TRANS_STAT").as_deref(), Some("C"));
         assert_eq!(r.order_status("ORIG_TRANS_AMT").as_deref(), Some("101"));
@@ -673,7 +734,8 @@ mod tests {
         let form = np.form_with_rnd(&req, "0123456789ABCDEFGHIJ").unwrap();
         let (last_key, last_val) = form.fields.last().unwrap();
         assert_eq!(last_key, "hash");
-        let recomputed = ver3_hash(form.fields[..form.fields.len() - 1].iter().map(|(k, v)| (k.as_str(), v.as_str())), "TRPS0200");
+        let recomputed =
+            ver3_hash(form.fields[..form.fields.len() - 1].iter().map(|(k, v)| (k.as_str(), v.as_str())), "TRPS0200");
         assert_eq!(&recomputed, last_val);
         assert!(form.fields.iter().any(|(k, v)| k == "taksit" && v.is_empty()));
         assert!(form.fields.iter().any(|(k, v)| k == "Ecom_Payment_Card_ExpDate_Year" && v == "30"));

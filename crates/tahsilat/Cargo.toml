@@ -37,3 +37,11 @@ zeroize = { version = "1", features = ["derive"] }
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 wiremock = "0.6"
+
+[[test]]
+name = "vectors"
+required-features = ["iyzico", "paytr", "nestpay"]
+
+[[test]]
+name = "flows"
+required-features = ["iyzico", "paytr", "nestpay"]

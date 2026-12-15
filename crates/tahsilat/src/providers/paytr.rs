@@ -50,8 +50,19 @@ impl std::fmt::Debug for PaytrConfig {
 }
 
 impl PaytrConfig {
-    pub fn new(merchant_id: impl Into<String>, merchant_key: impl Into<String>, merchant_salt: impl Into<String>) -> Self {
-        PaytrConfig { merchant_id: merchant_id.into(), merchant_key: merchant_key.into(), merchant_salt: merchant_salt.into(), test_mode: false, debug: false, base_url: BASE_URL.into() }
+    pub fn new(
+        merchant_id: impl Into<String>,
+        merchant_key: impl Into<String>,
+        merchant_salt: impl Into<String>,
+    ) -> Self {
+        PaytrConfig {
+            merchant_id: merchant_id.into(),
+            merchant_key: merchant_key.into(),
+            merchant_salt: merchant_salt.into(),
+            test_mode: false,
+            debug: false,
+            base_url: BASE_URL.into(),
+        }
     }
 
     pub fn test_mode(mut self, on: bool) -> Self {
@@ -87,13 +98,27 @@ impl Paytr {
     /// `merchant_id + user_ip + merchant_oid + email + payment_amount + payment_type
     ///  + installment_count + currency + test_mode + non_3d + salt`
     #[allow(clippy::too_many_arguments)]
-    pub fn direct_token(&self, user_ip: &str, merchant_oid: &str, email: &str, payment_amount: &str, payment_type: &str, installment_count: &str, currency: &str, test_mode: &str, non_3d: &str) -> String {
+    pub fn direct_token(
+        &self,
+        user_ip: &str,
+        merchant_oid: &str,
+        email: &str,
+        payment_amount: &str,
+        payment_type: &str,
+        installment_count: &str,
+        currency: &str,
+        test_mode: &str,
+        non_3d: &str,
+    ) -> String {
         self.token(&format!("{}{user_ip}{merchant_oid}{email}{payment_amount}{payment_type}{installment_count}{currency}{test_mode}{non_3d}", self.config.merchant_id))
     }
 
     /// `base64(HMAC(key, merchant_oid + salt + status + total_amount))`
     pub fn callback_hash(&self, merchant_oid: &str, status: &str, total_amount: &str) -> String {
-        hmac_sha256_b64(&self.config.merchant_key, &format!("{merchant_oid}{}{status}{total_amount}", self.config.merchant_salt))
+        hmac_sha256_b64(
+            &self.config.merchant_key,
+            &format!("{merchant_oid}{}{status}{total_amount}", self.config.merchant_salt),
+        )
     }
 
     /// `merchant_id + merchant_oid + return_amount + salt`
@@ -127,8 +152,22 @@ impl Paytr {
         let currency = paytr_currency(req.currency);
         let test_mode = if self.config.test_mode { "1" } else { "0" };
         let c = &req.customer;
-        let token = self.direct_token(&c.ip, &req.order_id, &c.email, &payment_amount, "card", &installment_count, currency, test_mode, "0");
-        let basket: Vec<(String, String, u32)> = req.basket_or_default().into_iter().map(|i| (i.name, i.unit_price.to_decimal_string(), i.quantity)).collect();
+        let token = self.direct_token(
+            &c.ip,
+            &req.order_id,
+            &c.email,
+            &payment_amount,
+            "card",
+            &installment_count,
+            currency,
+            test_mode,
+            "0",
+        );
+        let basket: Vec<(String, String, u32)> = req
+            .basket_or_default()
+            .into_iter()
+            .map(|i| (i.name, i.unit_price.to_decimal_string(), i.quantity))
+            .collect();
         let basket_json = serde_json::to_string(&basket).expect("basket serializes");
 
         let fields = [
@@ -157,7 +196,10 @@ impl Paytr {
             ("expiry_year", req.card.year_2()),
             ("cvv", req.card.cvv.clone()),
         ];
-        Ok(HtmlForm { action: format!("{}/odeme", self.base()), fields: fields.into_iter().map(|(k, v)| (k.to_string(), v)).collect() })
+        Ok(HtmlForm {
+            action: format!("{}/odeme", self.base()),
+            fields: fields.into_iter().map(|(k, v)| (k.to_string(), v)).collect(),
+        })
     }
 
     fn base(&self) -> &str {
@@ -168,7 +210,8 @@ impl Paytr {
         let response = self.http.post(format!("{}{path}", self.base())).form(form).send().await?;
         let status = response.status();
         let text = response.text().await?;
-        serde_json::from_str(&text).map_err(|_| Error::Protocol(format!("PayTR returned HTTP {status} with a non-JSON body")))
+        serde_json::from_str(&text)
+            .map_err(|_| Error::Protocol(format!("PayTR returned HTTP {status} with a non-JSON body")))
     }
 }
 
@@ -222,7 +265,11 @@ impl Gateway for Paytr {
 
     async fn start_3ds(&self, req: &PaymentRequest) -> Result<ThreeDsSession> {
         let form = self.direct_form(req)?;
-        Ok(ThreeDsSession { order_id: req.order_id.clone(), provider_payment_id: None, next_action: NextAction::Form { form } })
+        Ok(ThreeDsSession {
+            order_id: req.order_id.clone(),
+            provider_payment_id: None,
+            next_action: NextAction::Form { form },
+        })
     }
 
     /// Verifies a Bildirim URL notification. Reply [`CALLBACK_RESPONSE`] even for
@@ -246,7 +293,10 @@ impl Gateway for Paytr {
             provider_payment_id: None,
             auth_code: None,
             host_reference: None,
-            decline: (!approved).then(|| Decline { code: cb.get("failed_reason_code").map(Into::into), message: cb.get("failed_reason_msg").map(Into::into) }),
+            decline: (!approved).then(|| Decline {
+                code: cb.get("failed_reason_code").map(Into::into),
+                message: cb.get("failed_reason_msg").map(Into::into),
+            }),
             raw: serde_json::to_value(&cb.fields).unwrap_or_default(),
         })
     }
@@ -255,9 +305,23 @@ impl Gateway for Paytr {
         let amount = req.amount.to_decimal_string();
         let token = self.refund_token(&req.order_id, &amount);
         let v = self
-            .post_form("/odeme/iade", &[("merchant_id", &self.config.merchant_id), ("merchant_oid", &req.order_id), ("return_amount", &amount), ("paytr_token", &token)])
+            .post_form(
+                "/odeme/iade",
+                &[
+                    ("merchant_id", &self.config.merchant_id),
+                    ("merchant_oid", &req.order_id),
+                    ("return_amount", &amount),
+                    ("paytr_token", &token),
+                ],
+            )
             .await?;
-        Ok(OperationResult { success: is_success(&v), order_id: req.order_id.clone(), reference: s(&v, "reference_no"), decline: (!is_success(&v)).then(|| error_of(&v)), raw: v })
+        Ok(OperationResult {
+            success: is_success(&v),
+            order_id: req.order_id.clone(),
+            reference: s(&v, "reference_no"),
+            decline: (!is_success(&v)).then(|| error_of(&v)),
+            raw: v,
+        })
     }
 
     async fn cancel(&self, _req: &CancelRequest) -> Result<OperationResult> {
@@ -266,7 +330,12 @@ impl Gateway for Paytr {
 
     async fn status(&self, req: &StatusRequest) -> Result<Payment> {
         let token = self.status_token(&req.order_id);
-        let v = self.post_form("/odeme/durum-sorgu", &[("merchant_id", &self.config.merchant_id), ("merchant_oid", &req.order_id), ("paytr_token", &token)]).await?;
+        let v = self
+            .post_form(
+                "/odeme/durum-sorgu",
+                &[("merchant_id", &self.config.merchant_id), ("merchant_oid", &req.order_id), ("paytr_token", &token)],
+            )
+            .await?;
         let approved = is_success(&v);
         if !approved && s(&v, "err_no").as_deref() != Some("004") {
             let d = error_of(&v);
@@ -297,22 +366,43 @@ impl Gateway for Paytr {
             return Err(Error::Validation("bin must be 6-8 digits".into()));
         }
         let bin_token = self.bin_token(&bin);
-        let card = self.post_form("/odeme/api/bin-detail", &[("merchant_id", &self.config.merchant_id), ("bin_number", &bin), ("paytr_token", &bin_token)]).await?;
+        let card = self
+            .post_form(
+                "/odeme/api/bin-detail",
+                &[("merchant_id", &self.config.merchant_id), ("bin_number", &bin), ("paytr_token", &bin_token)],
+            )
+            .await?;
         if !is_success(&card) {
             let d = error_of(&card);
-            return Err(Error::provider(d.code.unwrap_or_else(|| s(&card, "status").unwrap_or_default()), d.message.unwrap_or_else(|| "BIN not found".into())));
+            return Err(Error::provider(
+                d.code.unwrap_or_else(|| s(&card, "status").unwrap_or_default()),
+                d.message.unwrap_or_else(|| "BIN not found".into()),
+            ));
         }
         let brand = s(&card, "brand").unwrap_or_else(|| "none".into());
         let mut options = vec![InstallmentOption { count: 1, monthly: q.amount, total: q.amount }];
         if brand != "none" {
             let request_id = random_alphanumeric(16);
             let token = self.installment_rates_token(&request_id);
-            let rates = self.post_form("/odeme/taksit-oranlari", &[("merchant_id", &self.config.merchant_id), ("request_id", &request_id), ("paytr_token", &token)]).await?;
-            let table = rates.get("oranlar").or_else(|| rates.get("rates")).and_then(|t| t.get(&brand)).and_then(Value::as_object);
+            let rates = self
+                .post_form(
+                    "/odeme/taksit-oranlari",
+                    &[("merchant_id", &self.config.merchant_id), ("request_id", &request_id), ("paytr_token", &token)],
+                )
+                .await?;
+            let table = rates
+                .get("oranlar")
+                .or_else(|| rates.get("rates"))
+                .and_then(|t| t.get(&brand))
+                .and_then(Value::as_object);
             if let Some(table) = table {
                 for count in 2u8..=12 {
                     // Rates are percentages, e.g. 3.45 → 345 basis points.
-                    let Some(bp) = table.get(&format!("taksit_{count}")).and_then(|r| s(&serde_json::json!({ "r": r }), "r")).and_then(|r| Amount::parse_rounded(&r).ok()) else {
+                    let Some(bp) = table
+                        .get(&format!("taksit_{count}"))
+                        .and_then(|r| s(&serde_json::json!({ "r": r }), "r"))
+                        .and_then(|r| Amount::parse_rounded(&r).ok())
+                    else {
                         continue;
                     };
                     let total = Amount::from_minor((q.amount.minor() * (10_000 + bp.minor()) + 5_000) / 10_000);
@@ -321,6 +411,11 @@ impl Gateway for Paytr {
                 }
             }
         }
-        Ok(InstallmentInfo { bank_name: s(&card, "bank"), card_family: Some(brand), card_type: s(&card, "cardType"), options })
+        Ok(InstallmentInfo {
+            bank_name: s(&card, "bank"),
+            card_family: Some(brand),
+            card_type: s(&card, "cardType"),
+            options,
+        })
     }
 }

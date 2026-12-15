@@ -1,0 +1,4 @@
+target
+.git
+*.toml.local
+tahsilat.toml

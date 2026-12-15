@@ -67,7 +67,15 @@ mod iyzico {
     }
 
     fn callback(md_status: &str) -> Callback {
-        [("status", "success"), ("paymentId", "P-1"), ("conversationId", "ORD-1001"), ("mdStatus", md_status), ("conversationData", "")].into_iter().collect()
+        [
+            ("status", "success"),
+            ("paymentId", "P-1"),
+            ("conversationId", "ORD-1001"),
+            ("mdStatus", md_status),
+            ("conversationData", ""),
+        ]
+        .into_iter()
+        .collect()
     }
 
     #[tokio::test]
@@ -94,7 +102,11 @@ mod iyzico {
     #[tokio::test]
     async fn failed_3d_secure_never_calls_iyzico() {
         let server = MockServer::start().await;
-        Mock::given(path("/payment/3dsecure/auth")).respond_with(ResponseTemplate::new(500)).expect(0).mount(&server).await;
+        Mock::given(path("/payment/3dsecure/auth"))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(0)
+            .mount(&server)
+            .await;
         let payment = gateway(&server).complete_3ds(&callback("0")).await.unwrap();
         assert_eq!(payment.status, PaymentStatus::Declined);
         assert_eq!(payment.decline.unwrap().code.as_deref(), Some("mdStatus=0"));
@@ -130,13 +142,17 @@ mod paytr {
         assert_eq!(get("expiry_year"), "30");
         assert_eq!(get("merchant_ok_url"), "https://shop.example/cb?result=ok");
         assert_eq!(get("user_basket"), r#"[["Kahve","50.00",2],["E-kitap","49.90",1]]"#);
-        let expected = p.direct_token("85.34.78.112", "ORD1001", "ali@example.com", "149.90", "card", "0", "TL", "1", "0");
+        let expected =
+            p.direct_token("85.34.78.112", "ORD1001", "ali@example.com", "149.90", "card", "0", "TL", "1", "0");
         assert_eq!(get("paytr_token"), expected);
     }
 
     #[tokio::test]
     async fn rejects_non_alphanumeric_order_ids() {
-        let err = gateway("https://www.paytr.com".into()).start_3ds(&sample_request("https://shop.example/cb")).await.unwrap_err();
+        let err = gateway("https://www.paytr.com".into())
+            .start_3ds(&sample_request("https://shop.example/cb"))
+            .await
+            .unwrap_err();
         assert!(matches!(err, Error::Validation(_)));
     }
 
@@ -144,9 +160,17 @@ mod paytr {
     async fn notification_is_verified() {
         let p = gateway("https://www.paytr.com".into());
         let hash = p.callback_hash("ORD1001", "success", "14990");
-        let cb: Callback = [("merchant_oid", "ORD1001"), ("status", "success"), ("total_amount", "14990"), ("payment_amount", "14990"), ("currency", "TL"), ("installment_count", "1"), ("hash", hash.as_str())]
-            .into_iter()
-            .collect();
+        let cb: Callback = [
+            ("merchant_oid", "ORD1001"),
+            ("status", "success"),
+            ("total_amount", "14990"),
+            ("payment_amount", "14990"),
+            ("currency", "TL"),
+            ("installment_count", "1"),
+            ("hash", hash.as_str()),
+        ]
+        .into_iter()
+        .collect();
         let payment = p.complete_3ds(&cb).await.unwrap();
         assert!(payment.is_approved());
         assert_eq!(payment.amount, Some(Amount::from_minor(14_990)));
@@ -170,7 +194,16 @@ mod paytr {
             .expect(1)
             .mount(&server)
             .await;
-        let result = p.refund(&RefundRequest { order_id: "ORD1001".into(), provider_payment_id: None, amount: Amount::from_minor(4_990), currency: Default::default(), ip: None }).await.unwrap();
+        let result = p
+            .refund(&RefundRequest {
+                order_id: "ORD1001".into(),
+                provider_payment_id: None,
+                amount: Amount::from_minor(4_990),
+                currency: Default::default(),
+                ip: None,
+            })
+            .await
+            .unwrap();
         assert!(result.success);
     }
 }
@@ -264,12 +297,36 @@ mod nestpay {
     async fn refund_and_cancel_use_credit_and_void() {
         let server = MockServer::start().await;
         let ok = "<CC5Response><Response>Approved</Response><ProcReturnCode>00</ProcReturnCode><TransId>T1</TransId></CC5Response>";
-        Mock::given(path("/fim/api")).and(body_string_contains("<Type>Credit</Type>")).and(body_string_contains("<Total>10.00</Total>")).and(header_exists("content-length")).respond_with(ResponseTemplate::new(200).set_body_string(ok)).expect(1).mount(&server).await;
-        Mock::given(path("/fim/api")).and(body_string_contains("<Type>Void</Type>")).respond_with(ResponseTemplate::new(200).set_body_string(ok)).expect(1).mount(&server).await;
+        Mock::given(path("/fim/api"))
+            .and(body_string_contains("<Type>Credit</Type>"))
+            .and(body_string_contains("<Total>10.00</Total>"))
+            .and(header_exists("content-length"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(ok))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(path("/fim/api"))
+            .and(body_string_contains("<Type>Void</Type>"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(ok))
+            .expect(1)
+            .mount(&server)
+            .await;
         let np = gateway(&server);
-        let refund = np.refund(&RefundRequest { order_id: "ORD-1001".into(), provider_payment_id: None, amount: Amount::from_major(10), currency: Default::default(), ip: None }).await.unwrap();
+        let refund = np
+            .refund(&RefundRequest {
+                order_id: "ORD-1001".into(),
+                provider_payment_id: None,
+                amount: Amount::from_major(10),
+                currency: Default::default(),
+                ip: None,
+            })
+            .await
+            .unwrap();
         assert!(refund.success);
-        let cancel = np.cancel(&tahsilat::CancelRequest { order_id: "ORD-1001".into(), provider_payment_id: None, ip: None }).await.unwrap();
+        let cancel = np
+            .cancel(&tahsilat::CancelRequest { order_id: "ORD-1001".into(), provider_payment_id: None, ip: None })
+            .await
+            .unwrap();
         assert!(cancel.success);
     }
 }
