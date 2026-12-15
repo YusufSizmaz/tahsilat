@@ -1,0 +1,18 @@
+[workspace]
+resolver = "2"
+members = ["crates/tahsilat"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.80"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/YusufSizmaz/tahsilat"
+authors = ["Yusuf Sizmaz"]
+keywords = ["payments", "iyzico", "paytr", "virtual-pos", "3d-secure"]
+categories = ["api-bindings", "finance", "web-programming"]
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

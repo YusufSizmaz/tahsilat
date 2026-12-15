@@ -1,0 +1,51 @@
+//! # tahsilat
+//!
+//! One API for Turkish payment providers, with 3D Secure built in.
+//!
+//! | Provider | 3D Secure | Refund | Cancel | Status | Installments |
+//! |---|---|---|---|---|---|
+//! | iyzico | ✅ | ✅ | ✅ | ✅ | ✅ |
+//! | PayTR (Direct API) | ✅ | ✅ | via refund | ✅ | ✅ |
+//! | NestPay / EST (Akbank, İşbank, Halkbank, Ziraat, TEB, …) | ✅ | ✅ | ✅ | ✅ | — |
+//! | Mock (no account needed) | ✅ | ✅ | ✅ | — | ✅ |
+//!
+//! ```no_run
+//! use tahsilat::{providers::iyzico::{Iyzico, IyzicoConfig}, Gateway};
+//!
+//! # async fn run(req: tahsilat::PaymentRequest) -> tahsilat::Result<()> {
+//! let gateway = Iyzico::new(IyzicoConfig::sandbox("api-key", "secret-key"));
+//! let session = gateway.start_3ds(&req).await?;
+//! // send session.next_action.to_html() to the shopper's browser
+//! # Ok(()) }
+//! ```
+//!
+//! Every hash and signature is checked against the providers' own reference
+//! implementations; see `tests/` for the vectors.
+
+#![forbid(unsafe_code)]
+#![warn(missing_debug_implementations)]
+
+pub mod crypto;
+mod error;
+mod gateway;
+mod money;
+pub mod providers;
+mod types;
+
+#[doc(hidden)]
+pub mod testing;
+
+pub use error::{Error, Result};
+pub use gateway::{Completion, Gateway, ProviderKind};
+pub use money::{Amount, Currency, ParseAmountError};
+pub use types::*;
+
+/// The HTTP client providers use unless you pass your own.
+pub fn default_http_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(45))
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .user_agent(concat!("tahsilat/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .expect("static client configuration is valid")
+}
