@@ -10,7 +10,7 @@ use serde_json::Value;
 
 use crate::crypto::{b64, b64_decode, ct_eq, hmac_sha256_hex, random_alphanumeric};
 use crate::error::{Error, Result};
-use crate::gateway::{Gateway, ProviderKind};
+use crate::gateway::{CallbackClaims, Gateway, ProviderKind};
 use crate::money::{Amount, Currency};
 use crate::types::*;
 
@@ -386,11 +386,21 @@ impl Gateway for Iyzico {
         })
     }
 
+    fn callback_claims(&self, cb: &Callback) -> CallbackClaims {
+        CallbackClaims {
+            order_id: cb.get("conversationId").map(Into::into),
+            provider_payment_id: cb.get("paymentId").map(Into::into),
+        }
+    }
+
     async fn complete_3ds(&self, cb: &Callback) -> Result<Payment> {
         let payment_id = cb.require("paymentId")?;
         let order_id = cb.get("conversationId").unwrap_or_default();
         let md_status = cb.get("mdStatus").unwrap_or_default();
         if cb.get("status") != Some("success") || md_status != "1" {
+            // Nothing was captured: iyzico only takes the money on our own
+            // /3dsecure/auth call below. The server binds paymentId to the order
+            // before calling this, so a forged "failure" can't touch another order.
             // 3D Secure failed at the bank; there is nothing to capture.
             return Ok(Payment {
                 order_id: order_id.to_string(),

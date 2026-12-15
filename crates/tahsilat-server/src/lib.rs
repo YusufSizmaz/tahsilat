@@ -23,7 +23,7 @@ use tahsilat::{
 };
 
 use crate::config::Config;
-use crate::store::{now, status_str, PaymentRecord, PendingPage, Store};
+use crate::store::{now, status_str, PaymentRecord, Store};
 use crate::webhook::Webhooks;
 
 pub struct AppState {
@@ -31,16 +31,26 @@ pub struct AppState {
     pub gateways: BTreeMap<String, Arc<dyn Gateway>>,
     pub store: Store,
     pub webhooks: Webhooks,
-    /// Orders whose 3D Secure completion is running, so a double-submitted
-    /// callback can never capture twice.
-    completing: tokio::sync::Mutex<std::collections::HashSet<String>>,
 }
 
 impl AppState {
     pub fn new(mut config: Config) -> Result<Arc<AppState>, String> {
         let gateways = config.build_gateways()?;
         let webhooks = Webhooks::new(config.webhook.take());
-        Ok(Arc::new(AppState { config, gateways, store: Store::default(), webhooks, completing: Default::default() }))
+        let state = Arc::new(AppState { config, gateways, store: Store::default(), webhooks });
+        // Unopened 3D Secure pages (which can hold card fields) expire.
+        if tokio::runtime::Handle::try_current().is_ok() {
+            let weak = Arc::downgrade(&state);
+            tokio::spawn(async move {
+                let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
+                loop {
+                    tick.tick().await;
+                    let Some(state) = weak.upgrade() else { break };
+                    state.store.sweep_pages().await;
+                }
+            });
+        }
+        Ok(state)
     }
 
     fn public_url(&self) -> &str {
@@ -211,7 +221,6 @@ async fn create_payment(
             failure_url,
             created_at: created,
             updated_at: created,
-            pending_page: None,
         })
         .await;
     if !reserved {
@@ -242,12 +251,8 @@ async fn create_payment(
         }
     };
     let token = random_alphanumeric(32);
-    s.store
-        .update(&req.order_id, |r| {
-            r.provider_payment_id = session.provider_payment_id.clone();
-            r.pending_page = Some(PendingPage { token: token.clone(), html: session.next_action.to_html() });
-        })
-        .await;
+    s.store.update(&req.order_id, |r| r.provider_payment_id = session.provider_payment_id.clone()).await;
+    s.store.put_page(&req.order_id, token.clone(), session.next_action.to_html()).await;
     tracing::info!(order_id = %req.order_id, provider = %body.provider, amount = %req.amount, "3D Secure started");
     Ok((
         StatusCode::CREATED,
@@ -257,6 +262,10 @@ async fn create_payment(
             "redirect_url": format!("{}/v1/3ds/{}?t={token}", s.public_url(), req.order_id),
         })),
     ))
+}
+
+fn busy() -> ApiError {
+    ApiError::new(StatusCode::CONFLICT, "operation_in_progress", "another operation on this payment is running; retry")
 }
 
 #[derive(Deserialize)]
@@ -273,22 +282,16 @@ async fn get_payment(
 ) -> ApiResult<Json<PaymentRecord>> {
     authorize(&s, &headers)?;
     let rec = record(&s, &order_id).await?;
-    if q.refresh {
+    // Refresh only settles payments whose result never arrived. Finished
+    // payments are never rolled back by a provider's coarser status view.
+    if q.refresh && !rec.is_final() {
+        let _lock = s.store.try_lock(&order_id).ok_or_else(busy)?;
         let gw = gateway(&s, &rec.provider)?;
         let payment = gw
             .status(&StatusRequest { order_id: order_id.clone(), provider_payment_id: rec.provider_payment_id.clone() })
             .await?;
-        let changed = s
-            .store
-            .update(&order_id, |r| {
-                let before = r.status;
-                r.apply(&payment);
-                (before != r.status).then(|| r.clone())
-            })
-            .await
-            .flatten();
-        if let Some(updated) = changed {
-            s.webhooks.send(event_for(updated.status), &updated);
+        if matches!(payment.status, PaymentStatus::Approved | PaymentStatus::Declined) {
+            finish(&s, &order_id, &payment).await;
         }
     }
     Ok(Json(record(&s, &order_id).await?))
@@ -311,6 +314,9 @@ async fn refund_payment(
 ) -> ApiResult<Json<serde_json::Value>> {
     authorize(&s, &headers)?;
     let body = body.map(|Json(b)| b).unwrap_or_default();
+    record(&s, &order_id).await?;
+    let _lock = s.store.try_lock(&order_id).ok_or_else(busy)?;
+    // Read again under the lock: nothing else can change it until we are done.
     let rec = record(&s, &order_id).await?;
     if !matches!(rec.status, PaymentStatus::Approved | PaymentStatus::PartiallyRefunded) {
         return Err(ApiError::new(
@@ -319,8 +325,7 @@ async fn refund_payment(
             format!("payment is {}", status_str(rec.status)),
         ));
     }
-    let captured = rec.amount;
-    let remaining = Amount::from_minor(captured.minor().saturating_sub(rec.refunded_amount.minor()));
+    let remaining = Amount::from_minor(rec.amount.minor().saturating_sub(rec.refunded_amount.minor()));
     let amount = body.amount.unwrap_or(remaining);
     if amount == Amount::ZERO || amount > remaining {
         return Err(ApiError::new(
@@ -339,8 +344,9 @@ async fn refund_payment(
             ip: body.ip,
         })
         .await?;
-    let updated = if result.success {
-        let updated = s
+    let mut payment = rec;
+    if result.success {
+        if let Some(u) = s
             .store
             .update(&order_id, |r| {
                 r.refunded_amount = r.refunded_amount.checked_add(amount).unwrap_or(r.refunded_amount);
@@ -352,17 +358,13 @@ async fn refund_payment(
                 r.updated_at = now();
                 r.clone()
             })
-            .await;
-        if let Some(u) = &updated {
-            s.webhooks.send("payment.refunded", u);
+            .await
+        {
+            s.webhooks.send("payment.refunded", &u);
+            payment = u;
         }
-        updated
-    } else {
-        None
-    };
-    Ok(Json(
-        json!({ "success": result.success, "amount": amount, "decline": result.decline, "payment": updated.unwrap_or(rec) }),
-    ))
+    }
+    Ok(Json(json!({ "success": result.success, "amount": amount, "decline": result.decline, "payment": payment })))
 }
 
 #[derive(Deserialize, Default)]
@@ -379,6 +381,8 @@ async fn cancel_payment(
 ) -> ApiResult<Json<serde_json::Value>> {
     authorize(&s, &headers)?;
     let body = body.map(|Json(b)| b).unwrap_or_default();
+    record(&s, &order_id).await?;
+    let _lock = s.store.try_lock(&order_id).ok_or_else(busy)?;
     let rec = record(&s, &order_id).await?;
     if rec.status != PaymentStatus::Approved {
         return Err(ApiError::new(
@@ -456,6 +460,10 @@ fn parse_pairs(raw: &[u8]) -> HashMap<String, String> {
     url::form_urlencoded::parse(raw).into_owned().collect()
 }
 
+fn invalid_callback() -> Response {
+    (StatusCode::BAD_REQUEST, Html(message_page("Geçersiz ödeme dönüşü.", "Invalid payment callback."))).into_response()
+}
+
 /// The shopper's browser comes back here from the bank / provider.
 async fn callback(
     State(s): State<S>,
@@ -472,70 +480,84 @@ async fn callback(
     let query = parse_pairs(query.as_deref().unwrap_or_default().as_bytes());
 
     if gw.completion() == Completion::ServerNotification {
-        // The provider tells us the result server-to-server; this is only the shopper coming back.
-        if rec.is_final() {
-            return Redirect::to(&rec.return_url()).into_response();
-        }
-        let mut pending = rec;
-        if query.get("result").map(String::as_str) == Some("fail") {
-            pending.status = PaymentStatus::Declined;
-        }
-        let mut url = pending.return_url();
-        if pending.status == PaymentStatus::Declined {
-            // Not authoritative until the notification arrives.
-            url = url.replace("status=declined", "status=pending");
-        }
+        // The provider reports the result server-to-server; this is only the
+        // shopper coming back, so it never changes the record.
+        let shown = if rec.is_final() { rec.status } else { PaymentStatus::Pending };
+        let target = if !rec.is_final() && query.get("result").map(String::as_str) == Some("fail") {
+            PaymentStatus::Declined
+        } else {
+            shown
+        };
+        let url = rec.return_url_with(target).replace("status=declined", &format!("status={}", status_str(shown)));
         return Redirect::to(&url).into_response();
+    }
+
+    let mut fields: BTreeMap<String, String> = query.into_iter().collect();
+    fields.extend(parse_pairs(&form));
+    let cb = Callback::new(fields);
+
+    // Refuse callbacks for another order *before* any money can move.
+    let claims = gw.callback_claims(&cb);
+    let order_matches = claims.order_id.as_deref() == Some(order_id.as_str());
+    // Providers that echo their payment id (iyzico) must echo the one we got at start.
+    // Without one, complete_3ds refuses the callback.
+    let payment_matches = match (&rec.provider_payment_id, &claims.provider_payment_id) {
+        (Some(expected), Some(got)) => ct_eq(expected, got),
+        _ => true,
+    };
+    if !order_matches || !payment_matches {
+        tracing::warn!(%order_id, %provider, claimed = ?claims.order_id, "callback does not belong to this order");
+        return invalid_callback();
     }
 
     if rec.is_final() {
         return Redirect::to(&rec.return_url()).into_response();
     }
-    if !s.completing.lock().await.insert(order_id.clone()) {
+    // Held until the result is stored, so a double submit can't capture twice.
+    let Some(_lock) = s.store.try_lock(&order_id) else {
         return (
             StatusCode::CONFLICT,
             Html(message_page("Ödemeniz işleniyor, lütfen bekleyin.", "Your payment is being processed.")),
         )
             .into_response();
+    };
+    let Some(rec) = s.store.get(&order_id).await else {
+        return invalid_callback();
+    };
+    if rec.is_final() {
+        return Redirect::to(&rec.return_url()).into_response();
     }
 
-    let mut fields: BTreeMap<String, String> = query.into_iter().collect();
-    fields.extend(parse_pairs(&form));
-    let result = gw.complete_3ds(&Callback::new(fields)).await;
-    s.completing.lock().await.remove(&order_id);
-
-    match result {
-        Ok(payment) if !payment.order_id.is_empty() && payment.order_id != order_id => {
-            tracing::warn!(%order_id, callback_order = %payment.order_id, "callback belongs to another order");
-            (StatusCode::BAD_REQUEST, Html(message_page("Geçersiz ödeme dönüşü.", "Invalid payment callback.")))
-                .into_response()
+    match gw.complete_3ds(&cb).await {
+        Ok(payment) if payment.order_id != order_id => {
+            tracing::error!(%order_id, callback_order = %payment.order_id, "provider result names another order");
+            invalid_callback()
         }
         Ok(payment) => {
-            let updated = finish(&s, &order_id, &payment).await;
-            Redirect::to(&updated.map(|r| r.return_url()).unwrap_or_default()).into_response()
+            let updated = finish(&s, &order_id, &payment).await.unwrap_or(rec);
+            Redirect::to(&updated.return_url()).into_response()
         }
         Err(GatewayError::InvalidSignature(what)) => {
             tracing::warn!(%order_id, %provider, what, "rejected a callback with a bad signature");
-            (StatusCode::BAD_REQUEST, Html(message_page("Geçersiz ödeme dönüşü.", "Invalid payment callback.")))
-                .into_response()
+            invalid_callback()
         }
         Err(e) => {
             // We could not confirm with the provider; the money may or may not have moved.
             // Leave it pending so GET /v1/payments/{id}?refresh=true can settle it.
             tracing::error!(%order_id, %provider, error = %e, "could not complete 3D Secure");
-            let mut pending = rec;
-            pending.status = PaymentStatus::Declined;
-            Redirect::to(&pending.return_url().replace("status=declined", "status=pending")).into_response()
+            let url = rec.return_url_with(PaymentStatus::Declined).replace("status=declined", "status=pending");
+            Redirect::to(&url).into_response()
         }
     }
 }
 
-/// Stores a final result once and fires the webhook.
+/// Stores a final result once and fires the webhook. A `Pending` result
+/// changes nothing.
 async fn finish(s: &AppState, order_id: &str, payment: &Payment) -> Option<PaymentRecord> {
     let (record, changed) = s
         .store
         .update(order_id, |r| {
-            if r.is_final() {
+            if r.is_final() || payment.status == PaymentStatus::Pending {
                 (r.clone(), false)
             } else {
                 r.apply(payment);
@@ -544,6 +566,7 @@ async fn finish(s: &AppState, order_id: &str, payment: &Payment) -> Option<Payme
         })
         .await?;
     if changed {
+        s.store.drop_page(order_id).await;
         tracing::info!(%order_id, status = status_str(record.status), "payment finished");
         s.webhooks.send(event_for(record.status), &record);
     }
@@ -553,8 +576,9 @@ async fn finish(s: &AppState, order_id: &str, payment: &Payment) -> Option<Payme
 /// Server-to-server notification (PayTR "Bildirim URL"). Answers `OK` once the
 /// data is verified, including for failed and duplicate notifications.
 async fn notify(State(s): State<S>, Path(provider): Path<String>, RawForm(form): RawForm) -> Response {
-    let Ok(gw) = gateway(&s, &provider).cloned() else {
-        return (StatusCode::NOT_FOUND, "unknown provider").into_response();
+    let Some(gw) = gateway(&s, &provider).ok().filter(|g| g.completion() == Completion::ServerNotification).cloned()
+    else {
+        return (StatusCode::NOT_FOUND, "no notification endpoint for this provider").into_response();
     };
     let cb = Callback::new(parse_pairs(&form).into_iter().collect());
     match gw.complete_3ds(&cb).await {

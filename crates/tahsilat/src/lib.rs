@@ -37,7 +37,7 @@ mod types;
 pub mod testing;
 
 pub use error::{Error, Result};
-pub use gateway::{Completion, Gateway, ProviderKind};
+pub use gateway::{CallbackClaims, Completion, Gateway, ProviderKind};
 pub use money::{Amount, Currency, ParseAmountError};
 pub use types::*;
 

@@ -15,7 +15,7 @@ use serde_json::Value;
 
 use crate::crypto::{ct_eq, hmac_sha256_b64, random_alphanumeric};
 use crate::error::{Error, Result};
-use crate::gateway::{Completion, Gateway, ProviderKind};
+use crate::gateway::{CallbackClaims, Completion, Gateway, ProviderKind};
 use crate::money::{Amount, Currency};
 use crate::types::*;
 
@@ -215,6 +215,12 @@ impl Paytr {
     }
 }
 
+/// `amount × (1 + bp/10_000)`, rounded half-up; `None` if it would overflow.
+fn scale_bp(amount: Amount, bp: u64) -> Option<Amount> {
+    let total = (u128::from(amount.minor()) * u128::from(10_000 + bp) + 5_000) / 10_000;
+    u64::try_from(total).ok().map(Amount::from_minor)
+}
+
 fn paytr_currency(c: Currency) -> &'static str {
     match c {
         Currency::Try => "TL",
@@ -261,6 +267,10 @@ impl Gateway for Paytr {
 
     fn completion(&self) -> Completion {
         Completion::ServerNotification
+    }
+
+    fn callback_claims(&self, cb: &Callback) -> CallbackClaims {
+        CallbackClaims { order_id: cb.get("merchant_oid").map(Into::into), provider_payment_id: None }
     }
 
     async fn start_3ds(&self, req: &PaymentRequest) -> Result<ThreeDsSession> {
@@ -346,6 +356,8 @@ impl Gateway for Paytr {
             order_id: req.order_id.clone(),
             status: match (approved, refunded) {
                 (true, true) => PaymentStatus::PartiallyRefunded,
+                // err 004: "not found or no successful payment yet". The notification decides.
+                (false, _) if s(&v, "err_no").as_deref() == Some("004") => PaymentStatus::Pending,
                 (true, false) => PaymentStatus::Approved,
                 _ => PaymentStatus::Declined,
             },
@@ -405,7 +417,7 @@ impl Gateway for Paytr {
                     else {
                         continue;
                     };
-                    let total = Amount::from_minor((q.amount.minor() * (10_000 + bp.minor()) + 5_000) / 10_000);
+                    let Some(total) = scale_bp(q.amount, bp.minor()) else { continue };
                     let monthly = Amount::from_minor((total.minor() + u64::from(count) / 2) / u64::from(count));
                     options.push(InstallmentOption { count, monthly, total });
                 }

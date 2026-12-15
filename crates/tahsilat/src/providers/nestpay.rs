@@ -22,7 +22,7 @@ use async_trait::async_trait;
 
 use crate::crypto::{ct_eq, random_alphanumeric, sha512_b64};
 use crate::error::{Error, Result};
-use crate::gateway::{Gateway, ProviderKind};
+use crate::gateway::{CallbackClaims, Gateway, ProviderKind};
 use crate::money::{Amount, Currency};
 use crate::types::*;
 
@@ -500,6 +500,13 @@ fn tag(name: &str, value: &str) -> String {
 impl Gateway for Nestpay {
     fn kind(&self) -> ProviderKind {
         ProviderKind::Nestpay
+    }
+
+    fn callback_claims(&self, cb: &Callback) -> CallbackClaims {
+        CallbackClaims {
+            order_id: cb.get("oid").or_else(|| cb.get("ReturnOid")).map(Into::into),
+            provider_payment_id: None,
+        }
     }
 
     async fn start_3ds(&self, req: &PaymentRequest) -> Result<ThreeDsSession> {

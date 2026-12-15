@@ -16,7 +16,7 @@ Amounts are **strings** with up to two decimals (`"149.90"`). Errors look like:
 |---|---|---|
 | 401 | `unauthorized` | missing or wrong API key |
 | 404 | `not_found`, `unknown_provider` | no such payment / provider name |
-| 409 | `duplicate_order`, `not_refundable`, `not_cancellable` | order id already used, or the payment is in the wrong state |
+| 409 | `duplicate_order`, `not_refundable`, `not_cancellable`, `operation_in_progress` | order id already used, the payment is in the wrong state, or another operation on it is running (retry) |
 | 422 | `validation_error` | the request can't be sent to a provider as is |
 | 501 | `unsupported` | the provider has no such operation (e.g. PayTR cancel) |
 | 502 | `provider_error`, `provider_unreachable` | the provider refused the request or could not be reached |
@@ -101,7 +101,7 @@ Treat this query as a hint for the UI. The source of truth is the webhook or `GE
 `status`: `pending`, `approved`, `declined`, `partially_refunded`, `refunded`, `cancelled`.
 `paid_amount` can exceed `amount` when the provider adds installment interest.
 
-Add `?refresh=true` to ask the provider for the current state first. Use it when a callback never arrived.
+Add `?refresh=true` to ask the provider for the current state first. Use it when a callback never arrived. It only settles `pending` payments, and only to `approved` or `declined`: a finished payment is returned as stored, never rolled back by the provider's status view.
 
 ## `POST /v1/payments/{order_id}/refund`
 
@@ -147,5 +147,5 @@ Shoppers and providers reach these endpoints. They need no API key and are prote
 |---|---|
 | `GET /v1/3ds/{order_id}?t=…` | the shopper's browser, once, to start 3D Secure |
 | `GET\|POST /v1/callback/{provider}/{order_id}` | the bank / iyzico / PayTR sending the shopper back |
-| `POST /v1/notify/{provider}` | PayTR's server ("Bildirim URL"): set it to `{public_url}/v1/notify/{provider name}` in the PayTR panel |
+| `POST /v1/notify/{provider}` | PayTR's server ("Bildirim URL"): set it to `{public_url}/v1/notify/{provider name}` in the PayTR panel. Exists only for providers that notify server-to-server (404 for the others) |
 | `GET /healthz` | your load balancer |

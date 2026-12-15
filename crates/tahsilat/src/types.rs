@@ -40,7 +40,7 @@ impl Card {
 
     /// First 6 digits (BIN), used for installment lookups.
     pub fn bin(&self) -> &str {
-        &self.number[..self.number.len().min(6)]
+        self.number.get(..6).unwrap_or(&self.number)
     }
 
     /// Month as two digits: `"07"`.
@@ -90,8 +90,8 @@ impl fmt::Debug for Card {
 
 /// Masks a card number, keeping the BIN and the last four digits.
 pub fn mask_pan(pan: &str) -> String {
-    if pan.len() < 10 {
-        return "*".repeat(pan.len());
+    if pan.len() < 10 || !pan.is_ascii() {
+        return "*".repeat(pan.chars().count());
     }
     format!("{}{}{}", &pan[..6], "*".repeat(pan.len() - 10), &pan[pan.len() - 4..])
 }
@@ -504,6 +504,14 @@ mod tests {
         assert!(dbg.contains("552879******0008"));
         assert!(!dbg.contains("5528790000000008"));
         assert!(!dbg.contains("123\""));
+    }
+
+    #[test]
+    fn masking_never_panics() {
+        assert_eq!(mask_pan("ğğğğğğğğğğğğ"), "************");
+        let card = Card::new("x", "ğğğğğğğğ", 1, 2030, "1");
+        assert_eq!(card.bin(), "ğğğ");
+        let _ = format!("{card:?}");
     }
 
     #[test]

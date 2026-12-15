@@ -32,6 +32,8 @@ cargo run -p tahsilat-server -- --demo
 
 Open <http://localhost:8080>: a demo shop pays through the built-in **mock bank**. It runs a real 3D Secure round trip (signed bank page, verified callback, redirect, payment record) with no account needed.
 
+![Demo: checkout, mock bank 3D Secure page, approved payment](docs/screenshots/flow.png)
+
 ## Providers
 
 | Provider | 3D Secure | Refund | Cancel | Status | Installments |
@@ -124,15 +126,15 @@ A payment library is only as good as its hashes, and a test that compares your c
 On top of that, [`tests/flows.rs`](crates/tahsilat/tests/flows.rs) runs every provider against mock HTTP servers that **recompute the signatures the way the provider would**, and [`tahsilat-server/tests/api.rs`](crates/tahsilat-server/tests/api.rs) drives full payments through the REST API: replayed callbacks, forged callbacks, double refunds and webhook signatures included.
 
 ```
-cargo test --workspace     # 58 tests, no network, no credentials
+cargo test --workspace     # 65 tests, no network, no credentials
 ```
 
 ## Security
 
 - **Money is never a float.** `Amount` is integer kuruş; JSON amounts are strings (`"149.90"`); `149.9` as a number is rejected.
-- **Card data:** wiped from memory on drop (`zeroize`), masked in every `Debug` print (`552879******0008`), never logged, never written to the payment record. The 3D Secure page that carries it is served **once**, behind an unguessable token, with `Cache-Control: no-store`.
-- **Every callback is verified** (bank `HASH`, PayTR notification hash, iyzico response signatures) with constant-time comparison before anything is stored. A callback for another order is refused.
-- **Captures happen once.** A refreshed or replayed callback cannot capture twice; concurrent callbacks are serialized per order.
+- **Card data:** wiped from memory on drop (`zeroize`), masked in every `Debug` print (`552879******0008`), never logged, never written to the payment record. The 3D Secure page that carries it is served **once**, behind an unguessable token, with `Cache-Control: no-store`; unopened pages expire after 15 minutes and are wiped.
+- **Every callback is verified** (bank `HASH`, PayTR notification hash, iyzico response signatures) with constant-time comparison before anything is stored. A callback that names another order (or another provider payment id) is refused **before** the provider is asked to capture.
+- **One operation per order at a time.** Callbacks, refunds, cancels and refreshes take a per-order lock, so a replayed callback can't capture twice and two concurrent refunds can't over-refund. A finished payment is never rolled back by a status refresh.
 - **Half 3D Secure is off by default** (`mdStatus` 2-4 shifts chargeback liability to you); turn it on per provider if you want it.
 - **The API refuses to start open:** without `api_keys` (≥ 16 characters) the server won't boot outside demo mode.
 - **PCI DSS:** with direct card APIs, card data passes through your server, which puts it in PCI DSS scope (SAQ D). Hosted-fields mode is on the roadmap.

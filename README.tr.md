@@ -35,6 +35,8 @@ cargo run -p tahsilat-server -- --demo
 
 <http://localhost:8080> adresini açın. Demo mağaza, içindeki **mock banka** üzerinden ödeme alır. Gerçek bir 3D Secure turu yapılır: imzalı banka sayfası, doğrulanan dönüş, yönlendirme ve ödeme kaydı. Hiçbir hesaba gerek yoktur.
 
+![Demo: ödeme formu, mock banka 3D Secure sayfası, onaylanan ödeme](docs/screenshots/flow.png)
+
 ## Sağlayıcılar
 
 | Sağlayıcı | 3D Secure | İade | İptal | Sorgu | Taksit |
@@ -95,7 +97,7 @@ Bir ödeme kütüphanesi ancak hash'leri kadar güvenilirdir. Kodu kendisiyle ka
 | iyzico | Resmi `iyzipay-node` SDK'sındaki `IYZWSv2` algoritması, bağımsız olarak hesaplandı; yanıt imzası alan sıraları iyzico dokümantasyonundan |
 
 ```
-cargo test --workspace     # 58 test; ağ ve hesap gerekmez
+cargo test --workspace     # 65 test; ağ ve hesap gerekmez
 ```
 
 ## Güvenlik
@@ -105,9 +107,9 @@ cargo test --workspace     # 58 test; ağ ve hesap gerekmez
   - Bellekten silinir (`zeroize`).
   - Her `Debug` çıktısında maskelenir (`552879******0008`).
   - Loglanmaz ve ödeme kaydına yazılmaz.
-  - Kart verisini taşıyan 3D sayfası tahmin edilemez bir token'la **tek seferlik** sunulur.
-- **Her dönüş doğrulanır:** banka `HASH`'i, PayTR bildirim hash'i ve iyzico yanıt imzaları. Karşılaştırmalar sabit zamanlıdır.
-- **Provizyon bir kez alınır.** Tekrarlanan ya da aynı anda gelen dönüşler çift çekim yapamaz.
+  - Kart verisini taşıyan 3D sayfası tahmin edilemez bir token'la **tek seferlik** sunulur; açılmayan sayfa 15 dakikada silinir.
+- **Her dönüş doğrulanır:** banka `HASH`'i, PayTR bildirim hash'i ve iyzico yanıt imzaları. Karşılaştırmalar sabit zamanlıdır. Başka bir siparişe ait dönüş, bankadan provizyon istenmeden **önce** reddedilir.
+- **Sipariş başına tek işlem.** Dönüş, iade, iptal ve yenileme sipariş bazında kilitlenir: tekrarlanan dönüş çift çekim yapamaz, eşzamanlı iadeler fazla iade yapamaz. Sonuçlanmış bir ödeme durum sorgusuyla geri alınmaz.
 - **Yarım 3D (mdStatus 2-4) varsayılan olarak kapalıdır**, çünkü ters ibraz riski size geçer.
 - **PCI DSS:** Doğrudan kart API'lerinde kart verisi sunucunuzdan geçer ve sunucunuz PCI kapsamına girer (SAQ D).
 

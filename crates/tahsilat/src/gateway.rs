@@ -38,6 +38,18 @@ pub enum Completion {
     ServerNotification,
 }
 
+/// What a callback *claims* to be about, read without verifying anything.
+///
+/// Servers compare this with the order they expect **before** calling
+/// [`Gateway::complete_3ds`], so a valid callback for order A posted to order
+/// B's URL is refused before any money moves.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CallbackClaims {
+    pub order_id: Option<String>,
+    /// iyzico `paymentId`; `None` for providers that assign no id up front.
+    pub provider_payment_id: Option<String>,
+}
+
 /// One interface over every provider.
 ///
 /// ```no_run
@@ -60,6 +72,9 @@ pub trait Gateway: Send + Sync {
 
     /// Starts a 3D Secure payment. Validates the request first.
     async fn start_3ds(&self, req: &PaymentRequest) -> Result<ThreeDsSession>;
+
+    /// The order id (and provider payment id) a callback claims, unverified.
+    fn callback_claims(&self, callback: &Callback) -> CallbackClaims;
 
     /// Verifies what the provider sent back and, where the provider needs it,
     /// asks it to capture the money. Forged data returns

@@ -19,6 +19,7 @@ Why tahsilat is built the way it is. Read this before adding a provider.
 
 ```rust
 async fn start_3ds(&self, req: &PaymentRequest) -> Result<ThreeDsSession>;
+fn callback_claims(&self, callback: &Callback) -> CallbackClaims; // unverified order id / payment id
 async fn complete_3ds(&self, callback: &Callback) -> Result<Payment>;
 async fn refund / cancel / status / installments
 fn completion(&self) -> Completion; // BrowserCallback | ServerNotification
@@ -54,9 +55,12 @@ pending ──(verified callback / notification)──▶ approved ──refund�
    └──▶ declined
 ```
 
-- A record moves out of `pending` **once**. Replayed callbacks redirect to the stored result. A per-order in-flight set makes sure two concurrent callbacks can't both call the bank's capture API.
-- If capture fails with a network error, the record stays `pending`: the money may or may not have moved. `GET /v1/payments/{id}?refresh=true` asks the provider.
-- The 3D Secure page (which can contain card fields) is handed out once against a 32-character random token, then dropped from memory.
+- A record moves out of `pending` **once**. Replayed callbacks redirect to the stored result.
+- Before a callback reaches the provider, the server compares what it *claims* (`Gateway::callback_claims`: order id, iyzico `paymentId`) with the order in the URL. Order A's valid callback posted to order B is refused before anything is captured.
+- Every operation that talks to the provider (callback, refund, cancel, refresh) holds a per-order lock until its result is stored, so two callbacks can't both capture and two refunds can't both pass the "remaining amount" check.
+- PayTR's browser return never changes the record; only the hashed notification does. A PayTR status query that answers "not found yet" (err 004) leaves the payment `pending`.
+- If capture fails with a network error, the record stays `pending`: the money may or may not have moved. `GET /v1/payments/{id}?refresh=true` asks the provider and only moves `pending` forward.
+- The 3D Secure page (which can contain card fields) lives apart from the payment record: never cloned, serialized or `Debug`-printed. It is handed out once against a 32-character random token, dropped when the payment finishes or after 15 minutes, and zeroized on drop.
 
 ## Storage
 

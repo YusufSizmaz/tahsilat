@@ -271,3 +271,106 @@ async fn api_guards() {
     let info: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(info["options"][0], json!({ "count": 1, "monthly": "100.00", "total": "100.00" }));
 }
+
+async fn open_bank_page(app: &Router, order_id: &str, card: &str) -> String {
+    let (status, _, body) =
+        call(app, Method::POST, "/v1/payments", Some(payment_body("mock", order_id, card)), None).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let redirect = serde_json::from_str::<Value>(&body).unwrap()["redirect_url"]
+        .as_str()
+        .unwrap()
+        .replace("https://pay.example.com", "");
+    call(app, Method::GET, &redirect, None, None).await.2
+}
+
+async fn status_of(app: &Router, order_id: &str) -> String {
+    let (_, _, body) = call(app, Method::GET, &format!("/v1/payments/{order_id}"), None, None).await;
+    serde_json::from_str::<Value>(&body).unwrap()["status"].as_str().unwrap().to_string()
+}
+
+#[tokio::test]
+async fn a_callback_for_another_order_is_refused_before_completion() {
+    let app = app(None);
+    let page_a = open_bank_page(&app, "ORD-A", "4111111111111111").await;
+    open_bank_page(&app, "ORD-B", "4111111111111111").await;
+
+    // A's valid, signed approval replayed against B: refused, and neither order moves.
+    let (_, form_a) = bank_form(&page_a, "approved");
+    let (status, _, _) = call(&app, Method::POST, "/v1/callback/mock/ORD-B", None, Some(form_a.clone())).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(status_of(&app, "ORD-A").await, "pending");
+    assert_eq!(status_of(&app, "ORD-B").await, "pending");
+
+    // A's own callback still completes A.
+    let (status, _, _) = call(&app, Method::POST, "/v1/callback/mock/ORD-A", None, Some(form_a)).await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(status_of(&app, "ORD-A").await, "approved");
+}
+
+#[tokio::test]
+async fn browser_callback_providers_have_no_notify_endpoint() {
+    let app = app(None);
+    let page = open_bank_page(&app, "ORD-N", "4111111111111111").await;
+    let (_, form) = bank_form(&page, "declined");
+    let (status, _, _) = call(&app, Method::POST, "/v1/notify/mock", None, Some(form)).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(status_of(&app, "ORD-N").await, "pending");
+}
+
+#[tokio::test]
+async fn refresh_never_rolls_back_a_finished_payment() {
+    let app = app(None);
+    let page = open_bank_page(&app, "ORD-R", "4111111111111111").await;
+    let (_, form) = bank_form(&page, "approved");
+    call(&app, Method::POST, "/v1/callback/mock/ORD-R", None, Some(form)).await;
+    call(&app, Method::POST, "/v1/payments/ORD-R/refund", None, None).await;
+    // The mock provider has no status endpoint; a finished payment doesn't ask it.
+    let (status, _, body) = call(&app, Method::GET, "/v1/payments/ORD-R?refresh=true", None, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["status"], "refunded");
+}
+
+#[tokio::test]
+async fn concurrent_refunds_never_exceed_the_captured_amount() {
+    let app = app(None);
+    let page = open_bank_page(&app, "ORD-C", "4111111111111111").await;
+    let (_, form) = bank_form(&page, "approved");
+    call(&app, Method::POST, "/v1/callback/mock/ORD-C", None, Some(form)).await;
+
+    let refunds = (0..8).map(|_| call(&app, Method::POST, "/v1/payments/ORD-C/refund", None, None));
+    let results = futures_join_all(refunds).await;
+    let ok = results.iter().filter(|(s, _, b)| *s == StatusCode::OK && b.contains("\"success\":true")).count();
+    assert_eq!(ok, 1, "exactly one full refund may succeed: {results:?}");
+    let (_, _, body) = call(&app, Method::GET, "/v1/payments/ORD-C", None, None).await;
+    let rec: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(rec["refunded_amount"], "149.90");
+    assert_eq!(rec["status"], "refunded");
+}
+
+async fn futures_join_all<F: std::future::Future>(futures: impl Iterator<Item = F>) -> Vec<F::Output> {
+    let handles: Vec<_> = futures.map(Box::pin).collect();
+    let mut out = Vec::new();
+    // Poll them together so they genuinely interleave on the test runtime.
+    let mut pending: Vec<_> = handles.into_iter().map(Some).collect();
+    std::future::poll_fn(|cx| {
+        let mut done = true;
+        for slot in pending.iter_mut() {
+            if let Some(f) = slot {
+                match f.as_mut().poll(cx) {
+                    std::task::Poll::Ready(v) => {
+                        out.push(v);
+                        *slot = None;
+                    }
+                    std::task::Poll::Pending => done = false,
+                }
+            }
+        }
+        if done {
+            std::task::Poll::Ready(())
+        } else {
+            std::task::Poll::Pending
+        }
+    })
+    .await;
+    out
+}

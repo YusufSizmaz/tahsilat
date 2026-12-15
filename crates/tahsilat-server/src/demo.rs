@@ -92,7 +92,7 @@ pub async fn result(State(s): State<S>, Query(q): Query<ResultQuery>) -> Html<St
         currency = r.currency,
         inst = r.installment,
         provider = html(&r.provider),
-        auth = r.auth_code.as_deref().unwrap_or("—"),
+        auth = html(r.auth_code.as_deref().unwrap_or("—")),
     ))
 }
 

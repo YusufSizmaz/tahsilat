@@ -10,7 +10,7 @@ use async_trait::async_trait;
 
 use crate::crypto::{ct_eq, hmac_sha256_hex};
 use crate::error::{Error, Result};
-use crate::gateway::{Gateway, ProviderKind};
+use crate::gateway::{CallbackClaims, Gateway, ProviderKind};
 use crate::money::{Amount, Currency};
 use crate::types::*;
 
@@ -74,6 +74,10 @@ impl Gateway for Mock {
         ProviderKind::Mock
     }
 
+    fn callback_claims(&self, cb: &Callback) -> CallbackClaims {
+        CallbackClaims { order_id: cb.get("order_id").map(Into::into), provider_payment_id: None }
+    }
+
     async fn start_3ds(&self, req: &PaymentRequest) -> Result<ThreeDsSession> {
         req.validate()?;
         Ok(ThreeDsSession {
@@ -135,11 +139,15 @@ impl Gateway for Mock {
         // 0% for 1-3 months, then 2% per extra month, rounded to the kuruş.
         let options = [1u8, 2, 3, 6, 9, 12]
             .into_iter()
-            .map(|count| {
-                let rate_bp = if count <= 3 { 0 } else { u64::from(count - 3) * 200 };
-                let total = Amount::from_minor((q.amount.minor() * (10_000 + rate_bp) + 5_000) / 10_000);
-                let monthly = Amount::from_minor((total.minor() + u64::from(count) / 2) / u64::from(count));
-                InstallmentOption { count, monthly, total }
+            .filter_map(|count| {
+                let rate_bp = if count <= 3 { 0 } else { u128::from(count - 3) * 200 };
+                let total = u64::try_from((u128::from(q.amount.minor()) * (10_000 + rate_bp) + 5_000) / 10_000).ok()?;
+                let monthly = (total + u64::from(count) / 2) / u64::from(count);
+                Some(InstallmentOption {
+                    count,
+                    monthly: Amount::from_minor(monthly),
+                    total: Amount::from_minor(total),
+                })
             })
             .collect();
         Ok(InstallmentInfo {
