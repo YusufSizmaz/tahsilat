@@ -66,7 +66,7 @@ async fn main() {
     if args.iter().any(|a| a == "--check") {
         match config.build_gateways() {
             Ok(g) => {
-                println!("config OK: {} provider(s): {}", g.len(), g.keys().cloned().collect::<Vec<_>>().join(", "));
+                println!("config OK: {} provider(s): {}", g.len(), g.names().cloned().collect::<Vec<_>>().join(", "));
                 return;
             }
             Err(e) => fail(&e),

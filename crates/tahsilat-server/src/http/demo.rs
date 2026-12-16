@@ -5,8 +5,8 @@ use axum::extract::{Query, State};
 use axum::response::Html;
 use serde::Deserialize;
 
-use crate::store::status_str;
-use crate::S;
+use super::{pages, S};
+use crate::domain::payment::status_name;
 
 const STYLE: &str = r#"
 *{box-sizing:border-box}body{margin:0;font-family:ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif;background:#fafaf9;color:#1c1917}
@@ -21,7 +21,7 @@ dl{display:grid;grid-template-columns:auto 1fr;gap:8px 16px;font-size:14px;margi
 "#;
 
 pub async fn checkout(State(s): State<S>) -> Html<String> {
-    let provider = s.gateways.keys().next().cloned().unwrap_or_else(|| "mock".into());
+    let provider = s.payments.gateways().names().next().cloned().unwrap_or_else(|| "mock".into());
     Html(format!(
         r#"<!DOCTYPE html><html lang="tr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>tahsilat demo</title><style>{STYLE}</style></head>
 <body><main><h1>Kahve Dükkânı</h1><p class="sub">tahsilat demo · provider <code>{provider}</code></p>
@@ -65,10 +65,10 @@ pub struct ResultQuery {
 }
 
 pub async fn result(State(s): State<S>, Query(q): Query<ResultQuery>) -> Html<String> {
-    let Some(r) = s.store.get(&q.order_id).await else {
-        return Html(crate::message_page("Ödeme bulunamadı.", "Payment not found."));
+    let Ok(Some(r)) = s.payments.find(&q.order_id) else {
+        return Html(pages::message_page("Ödeme bulunamadı.", "Payment not found."));
     };
-    let status = status_str(r.status);
+    let status = status_name(r.status);
     let headline = match status {
         "approved" => "Ödeme alındı",
         "declined" => "Ödeme reddedildi",
