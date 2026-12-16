@@ -36,6 +36,7 @@ mod error;
 mod gateway;
 mod money;
 pub mod providers;
+mod secret;
 mod types;
 
 #[doc(hidden)]
@@ -44,6 +45,7 @@ pub mod testing;
 pub use error::{Error, Result};
 pub use gateway::{CallbackClaims, Completion, Gateway, ProviderKind};
 pub use money::{Amount, Currency, ParseAmountError};
+pub use secret::Secret;
 pub use types::*;
 
 /// The HTTP client providers use unless you pass your own.

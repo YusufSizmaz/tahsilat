@@ -18,5 +18,7 @@ pub mod payfor;
 pub mod paytr;
 #[cfg(feature = "posnet")]
 pub mod posnet;
+#[allow(dead_code)] // each provider uses the parts it needs
+pub(crate) mod kit;
 #[cfg(feature = "xml")]
 pub(crate) mod xml;
