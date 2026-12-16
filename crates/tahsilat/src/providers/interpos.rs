@@ -22,15 +22,20 @@
 //! callback's `HASHPARAMS`, joined, plus the merchant pass. Unlike mews, it is
 //! checked in every model.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 
 use async_trait::async_trait;
 
-use crate::crypto::{ct_eq, random_alphanumeric, sha1_b64};
+use crate::crypto::{ct_eq, random_alphanumeric};
 use crate::error::{Error, Result};
 use crate::gateway::{CallbackClaims, Gateway, ProviderKind};
 use crate::money::{Amount, Currency};
+use crate::secret::Secret;
 use crate::types::*;
+
+use super::kit::{self, plain_amount, BankAnswer, Echo, Fields, Ids};
+
+pub use crate::StoreType;
 
 pub const TEST_GATE_URL: &str = "https://test.inter-vpos.com.tr/mpi/Default.aspx";
 pub const TEST_HOST_URL: &str = "https://test.inter-vpos.com.tr/mpi/3DHost.aspx";
@@ -39,36 +44,14 @@ pub const PRODUCTION_GATE_URL: &str = "https://inter-vpos.com.tr/mpi/Default.asp
 pub const PRODUCTION_HOST_URL: &str = "https://inter-vpos.com.tr/mpi/3DHost.aspx";
 pub const PRODUCTION_API_URL: &str = "https://inter-vpos.com.tr/mpi/Default.aspx";
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub enum StoreType {
-    /// `3DModel`: you capture with a form POST after 3D Secure.
-    #[default]
-    ThreeD,
-    /// `3DPay`: the bank captures; the callback carries the result.
-    ThreeDPay,
-    /// `3DHost`: like `3DPay`, with the card entered on the bank's page.
-    ThreeDHost,
-}
-
-impl StoreType {
-    /// The bank's `SecureType` value.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            StoreType::ThreeD => "3DModel",
-            StoreType::ThreeDPay => "3DPay",
-            StoreType::ThreeDHost => "3DHost",
-        }
-    }
-}
-
 /// Credentials from the bank. `user_code`/`user_pass` are the *API* user.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct InterposConfig {
     pub shop_code: String,
     pub user_code: String,
-    pub user_pass: String,
+    pub user_pass: Secret,
     /// The 3D secret ("MerchantPass").
-    pub merchant_pass: String,
+    pub merchant_pass: Secret,
     pub gate_url: String,
     pub host_url: String,
     pub api_url: String,
@@ -78,29 +61,13 @@ pub struct InterposConfig {
     pub allow_half_3d: bool,
 }
 
-impl std::fmt::Debug for InterposConfig {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("InterposConfig")
-            .field("shop_code", &self.shop_code)
-            .field("user_code", &self.user_code)
-            .field("user_pass", &"***")
-            .field("merchant_pass", &"***")
-            .field("gate_url", &self.gate_url)
-            .field("host_url", &self.host_url)
-            .field("api_url", &self.api_url)
-            .field("store_type", &self.store_type)
-            .field("allow_half_3d", &self.allow_half_3d)
-            .finish()
-    }
-}
-
 impl InterposConfig {
     /// DenizBank production URLs.
     pub fn new(
         shop_code: impl Into<String>,
         user_code: impl Into<String>,
-        user_pass: impl Into<String>,
-        merchant_pass: impl Into<String>,
+        user_pass: impl Into<Secret>,
+        merchant_pass: impl Into<Secret>,
     ) -> Self {
         InterposConfig {
             shop_code: shop_code.into(),
@@ -119,8 +86,8 @@ impl InterposConfig {
     pub fn new_test(
         shop_code: impl Into<String>,
         user_code: impl Into<String>,
-        user_pass: impl Into<String>,
-        merchant_pass: impl Into<String>,
+        user_pass: impl Into<Secret>,
+        merchant_pass: impl Into<Secret>,
     ) -> Self {
         let mut c = Self::new(shop_code, user_code, user_pass, merchant_pass);
         c.gate_url = TEST_GATE_URL.into();
@@ -135,15 +102,10 @@ impl InterposConfig {
     }
 }
 
+#[derive(Debug)]
 pub struct Interpos {
     config: InterposConfig,
     http: reqwest::Client,
-}
-
-impl std::fmt::Debug for Interpos {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Interpos").field("config", &self.config).finish()
-    }
 }
 
 // ---------------------------------------------------------------- hashes
@@ -152,7 +114,7 @@ impl std::fmt::Debug for Interpos {
 /// FailUrl + TxnType + InstallmentCount + Rnd + MerchantPass))`. `parts` is
 /// those eight values in that order, exactly as posted.
 pub fn form_hash(parts: [&str; 8], merchant_pass: &str) -> String {
-    sha1_b64(format!("{}{merchant_pass}", parts.concat()).as_bytes())
+    kit::sha1_form_hash(parts, merchant_pass)
 }
 
 /// The callback hash: `base64(sha1(concat(values of the HASHPARAMS names) +
@@ -160,35 +122,17 @@ pub fn form_hash(parts: [&str; 8], merchant_pass: &str) -> String {
 /// `HASHPARAMS` ends with adds nothing.
 pub fn callback_hash(hash_params: &str, merchant_pass: &str, cb: &Callback) -> String {
     let values: String = hash_params.split(':').map(|name| cb.get(name).unwrap_or_default()).collect();
-    sha1_b64(format!("{values}{merchant_pass}").as_bytes())
+    crate::crypto::sha1_b64(format!("{values}{merchant_pass}").as_bytes())
 }
 
 /// Fields that must be covered by `HASHPARAMS`: without them a replayed hash
 /// could vouch for a different order, amount or 3D result.
 const REQUIRED_HASH_PARAMS: &[&str] = &["PurchAmount", "Currency", "OrderId", "ProcReturnCode", "mdStatus"];
 
-/// `1`, `1.1`, `100.25`, `10`: the shortest dotted form, as PHP prints floats.
-fn plain_amount(a: Amount) -> String {
-    let (major, minor) = (a.minor() / 100, a.minor() % 100);
-    match minor {
-        0 => major.to_string(),
-        m if m % 10 == 0 => format!("{major}.{}", m / 10),
-        m => format!("{major}.{m:02}"),
-    }
-}
-
 /// Parses a callback/response amount such as `1,01` or `1.234,56`.
 fn parse_amount(s: &str) -> Option<Amount> {
     let s = if s.contains(',') { s.replace('.', "").replace(',', ".") } else { s.to_string() };
     Amount::parse_rounded(&s).ok()
-}
-
-fn installment_field(n: u8) -> String {
-    if n <= 1 {
-        String::new()
-    } else {
-        n.to_string()
-    }
 }
 
 /// DenizBank's `CardType`: VISA 0, MASTERCARD 1, AMEX 2, TROY 3, empty if unknown.
@@ -228,39 +172,31 @@ fn parse_response(body: &str) -> Result<HashMap<String, String>> {
     Ok(out)
 }
 
-/// Form-urlencoded body. `None` values are dropped, like `http_build_query`
-/// drops PHP nulls; empty strings are kept (`Key=`).
-fn form_body(fields: &[(&str, Option<&str>)]) -> String {
-    let mut s = url::form_urlencoded::Serializer::new(String::new());
-    for (k, v) in fields {
-        if let Some(v) = v {
-            s.append_pair(k, v);
-        }
-    }
-    s.finish()
-}
-
+/// A parsed `Key=Value;;Key=Value` answer.
 #[derive(Debug, Default)]
-struct InterposResponse(HashMap<String, String>);
+struct InterposResponse(Fields);
 
 impl InterposResponse {
-    fn get(&self, k: &str) -> Option<String> {
-        self.0.get(k).filter(|v| !v.is_empty()).cloned()
+    fn get(&self, key: &str) -> Option<String> {
+        self.0.get(key)
     }
+}
 
+impl BankAnswer for InterposResponse {
     fn approved(&self) -> bool {
-        self.0.get("ProcReturnCode").map(String::as_str) == Some("00")
+        self.0.is("ProcReturnCode", "00")
     }
 
     fn decline(&self) -> Decline {
-        Decline {
-            code: self.get("ErrorCode").or_else(|| self.get("ProcReturnCode")),
-            message: self.get("ErrorMessage"),
-        }
+        Decline { code: self.0.first(&["ErrorCode", "ProcReturnCode"]), message: self.get("ErrorMessage") }
     }
 
     fn raw(&self) -> serde_json::Value {
-        serde_json::to_value(&self.0).unwrap_or_default()
+        self.0.raw()
+    }
+
+    fn reference(&self) -> Option<String> {
+        self.0.first(&["TransId", "HostRefNum"])
     }
 }
 
@@ -282,7 +218,7 @@ impl Interpos {
         req.validate()?;
         let c = &self.config;
         let amount = plain_amount(req.amount);
-        let installment = installment_field(req.installment);
+        let installment = kit::installment_or_empty(req.installment);
         let txn_type = "Auth";
         let hash = form_hash(
             [&c.shop_code, &req.order_id, &amount, &req.callback_url, &req.callback_url, txn_type, &installment, rnd],
@@ -291,7 +227,7 @@ impl Interpos {
         let mut fields: Vec<(String, String)> = [
             ("ShopCode", c.shop_code.clone()),
             ("TxnType", txn_type.into()),
-            ("SecureType", c.store_type.as_str().into()),
+            ("SecureType", kit::secure_type(c.store_type).into()),
             ("PurchAmount", amount),
             ("OrderId", req.order_id.clone()),
             ("OkUrl", req.callback_url.clone()),
@@ -339,39 +275,20 @@ impl Interpos {
         }
     }
 
-    fn md_status_ok(&self, md: &str) -> bool {
-        md == "1" || (self.config.allow_half_3d && matches!(md, "2" | "3" | "4"))
-    }
-
     /// `UserCode`, `UserPass`, `ShopCode`, then the operation's own fields.
     async fn call(&self, rest: &[(&str, Option<&str>)]) -> Result<InterposResponse> {
         let c = &self.config;
         let mut fields: Vec<(&str, Option<&str>)> =
             vec![("UserCode", Some(&c.user_code)), ("UserPass", Some(&c.user_pass)), ("ShopCode", Some(&c.shop_code))];
         fields.extend_from_slice(rest);
-        let response = self
-            .http
-            .post(&c.api_url)
-            .header("Content-Type", "application/x-www-form-urlencoded")
-            .body(form_body(&fields))
-            .send()
-            .await?;
-        let bytes = response.bytes().await?;
+        let bytes = kit::post(&self.http, &c.api_url, Some(kit::FORM), kit::form_body(fields)).await?;
         // UNVERIFIED: the response charset; mews treats it as UTF-8 and the
         // sampled messages are ASCII.
-        Ok(InterposResponse(parse_response(&String::from_utf8_lossy(&bytes))?))
+        Ok(InterposResponse(parse_response(&String::from_utf8_lossy(&bytes))?.into()))
     }
 
     async fn operation(&self, order_id: &str, rest: &[(&str, Option<&str>)]) -> Result<OperationResult> {
-        let r = self.call(rest).await?;
-        let ok = r.approved();
-        Ok(OperationResult {
-            success: ok,
-            order_id: order_id.to_string(),
-            reference: r.get("TransId").or_else(|| r.get("HostRefNum")),
-            decline: (!ok).then(|| r.decline()),
-            raw: r.raw(),
-        })
+        Ok(self.call(rest).await?.into_operation(order_id))
     }
 }
 
@@ -453,11 +370,7 @@ impl Gateway for Interpos {
             ])
             .await?;
         if !r.approved() {
-            let d = r.decline();
-            return Err(Error::provider(
-                d.code.unwrap_or_default(),
-                d.message.unwrap_or_else(|| "order not found".into()),
-            ));
+            return Err(kit::lookup_error(r.decline()));
         }
         let amount = r.get("PurchAmount").as_deref().and_then(parse_amount);
         let refunded = r.get("RefundedAmount").as_deref().and_then(parse_amount).filter(|a| *a != Amount::ZERO);
@@ -490,26 +403,6 @@ impl Gateway for Interpos {
     }
 }
 
-fn callback_raw(cb: &Callback) -> serde_json::Value {
-    // The bank sends a masked `Pan`; drop anything card-like all the same.
-    let safe: BTreeMap<&String, &String> = cb
-        .fields
-        .iter()
-        .filter(|(k, _)| !matches!(k.to_ascii_lowercase().as_str(), "pan" | "cvv2" | "expiry" | "cardholdername"))
-        .collect();
-    serde_json::to_value(safe).unwrap_or_default()
-}
-
-/// Meaning of an InterPos `mdStatus`.
-pub fn md_status_message(md: &str) -> &'static str {
-    match md {
-        "1" => "Full 3D Secure authentication",
-        "2" | "3" | "4" => "Half 3D Secure: card or issuer not enrolled",
-        "0" => "3D Secure authentication failed",
-        _ => "3D Secure was not completed",
-    }
-}
-
 impl Interpos {
     /// The 3D completion; `resume_installment` is the count from `start_3ds`, when known.
     async fn complete(&self, cb: &Callback, resume_installment: Option<u8>) -> Result<Payment> {
@@ -530,87 +423,71 @@ impl Interpos {
         let installment_raw = cb.get("InstallmentCount").unwrap_or_default();
         let installment =
             resume_installment.or_else(|| installment_raw.parse::<u8>().ok().map(|n| n.max(1))).or(Some(1));
-        let declined = |code: Option<String>, message: Option<String>| Payment {
-            order_id: oid.clone(),
-            status: PaymentStatus::Declined,
-            amount,
-            currency,
-            installment,
-            provider_payment_id: None,
-            auth_code: None,
-            host_reference: None,
-            decline: Some(Decline { code, message }),
-            raw: callback_raw(cb),
-        };
+        let echo = Echo { order_id: oid, amount, currency, installment };
+        let raw = kit::callback_raw(cb);
         let filled = |k: &str| cb.get(k).filter(|v| !v.is_empty()).map(String::from);
 
-        if !self.md_status_ok(md_status) {
-            let code = filled("ErrorCode")
-                .or_else(|| filled("ProcReturnCode"))
-                .or_else(|| Some(format!("mdStatus={md_status}")));
-            let message = filled("ErrorMessage").or_else(|| Some(md_status_message(md_status).into()));
-            return Ok(declined(code, message));
+        if !kit::md_status_ok(md_status, self.config.allow_half_3d) {
+            let decline = Decline {
+                code: filled("ErrorCode")
+                    .or_else(|| filled("ProcReturnCode"))
+                    .or_else(|| Some(format!("mdStatus={md_status}"))),
+                message: kit::md_status_decline(md_status, cb.get("ErrorMessage")).message,
+            };
+            return Ok(echo.declined(decline, None, raw));
         }
 
         match self.config.store_type {
             StoreType::ThreeDPay | StoreType::ThreeDHost => {
                 if cb.get("ProcReturnCode") != Some("00") {
-                    return Ok(declined(
-                        filled("ErrorCode").or_else(|| filled("ProcReturnCode")),
-                        filled("ErrorMessage"),
-                    ));
+                    let decline = Decline {
+                        code: filled("ErrorCode").or_else(|| filled("ProcReturnCode")),
+                        message: filled("ErrorMessage"),
+                    };
+                    return Ok(echo.declined(decline, None, raw));
                 }
-                Ok(Payment {
-                    order_id: oid.clone(),
-                    status: PaymentStatus::Approved,
-                    amount,
-                    currency,
-                    installment,
+                let ids = Ids {
                     provider_payment_id: filled("TransId"),
                     auth_code: filled("AuthCode"),
                     host_reference: filled("HostRefNum"),
-                    decline: None,
-                    raw: callback_raw(cb),
-                })
+                };
+                Ok(echo.approved(PaymentStatus::Approved, ids, raw))
             }
             StoreType::ThreeD => {
-                // Order id, amount and currency are under the callback hash, so
-                // they are exactly what the shopper authenticated.
-                let amount_str = plain_amount(amount.ok_or_else(|| Error::Protocol("callback PurchAmount".into()))?);
-                let currency_code = currency.ok_or_else(|| Error::Protocol("callback Currency".into()))?.iso_numeric();
-                let md = cb.require("MD")?;
-                let installment_param = installment_field(installment.unwrap_or(1));
-                let r = self
-                    .call(&[
-                        ("TxnType", Some("Auth")),
-                        ("SecureType", Some("NonSecure")),
-                        ("OrderId", Some(&oid)),
-                        ("PurchAmount", Some(&amount_str)),
-                        ("Currency", Some(currency_code)),
-                        ("InstallmentCount", Some(&installment_param)),
-                        ("MD", Some(md)),
-                        ("PayerTxnId", Some(cb.get("PayerTxnId").unwrap_or_default())),
-                        ("Eci", Some(cb.get("Eci").unwrap_or_default())),
-                        ("PayerAuthenticationCode", Some(cb.get("PayerAuthenticationCode").unwrap_or_default())),
-                        ("MOTO", Some("0")),
-                        ("Lang", Some("tr")),
-                    ])
-                    .await?;
-                let approved = r.approved();
-                Ok(Payment {
-                    order_id: oid.clone(),
-                    status: if approved { PaymentStatus::Approved } else { PaymentStatus::Declined },
-                    amount,
-                    currency,
-                    installment,
+                let r = self.capture_after_3d(cb, &echo).await?;
+                let ids = Ids {
                     provider_payment_id: r.get("TransId"),
                     auth_code: r.get("AuthCode"),
                     host_reference: r.get("HostRefNum"),
-                    decline: (!approved).then(|| r.decline()),
-                    raw: r.raw(),
-                })
+                };
+                Ok(echo.after_answer(PaymentStatus::Approved, &r, ids))
             }
         }
+    }
+
+    /// The `NonSecure` call that takes the money after 3D Secure. Order id,
+    /// amount and currency are under the callback hash, so they are exactly
+    /// what the shopper authenticated.
+    async fn capture_after_3d(&self, cb: &Callback, echo: &Echo) -> Result<InterposResponse> {
+        let amount = plain_amount(echo.amount.ok_or_else(|| Error::Protocol("callback PurchAmount".into()))?);
+        let currency = echo.currency.ok_or_else(|| Error::Protocol("callback Currency".into()))?.iso_numeric();
+        let md = cb.require("MD")?;
+        let installment = kit::installment_or_empty(echo.installment.unwrap_or(1));
+        self.call(&[
+            ("TxnType", Some("Auth")),
+            ("SecureType", Some("NonSecure")),
+            ("OrderId", Some(&echo.order_id)),
+            ("PurchAmount", Some(&amount)),
+            ("Currency", Some(currency)),
+            ("InstallmentCount", Some(&installment)),
+            ("MD", Some(md)),
+            ("PayerTxnId", Some(cb.get("PayerTxnId").unwrap_or_default())),
+            ("Eci", Some(cb.get("Eci").unwrap_or_default())),
+            ("PayerAuthenticationCode", Some(cb.get("PayerAuthenticationCode").unwrap_or_default())),
+            ("MOTO", Some("0")),
+            ("Lang", Some("tr")),
+        ])
+        .await
     }
 }
 
@@ -639,8 +516,8 @@ mod tests {
 
     #[test]
     fn single_payment_installment_is_empty() {
-        assert_eq!(installment_field(1), "");
-        assert_eq!(installment_field(6), "6");
+        assert_eq!(kit::installment_or_empty(1), "");
+        assert_eq!(kit::installment_or_empty(6), "6");
     }
 
     #[test]
@@ -655,7 +532,7 @@ mod tests {
 
     #[test]
     fn form_body_drops_nulls_and_encodes() {
-        let body = form_body(&[("OrderId", None), ("a", Some("x y&z")), ("InstallmentCount", Some(""))]);
+        let body = kit::form_body([("OrderId", None), ("a", Some("x y&z")), ("InstallmentCount", Some(""))]);
         assert_eq!(body, "a=x+y%26z&InstallmentCount=");
     }
 

@@ -22,17 +22,19 @@
 //! when `HashType` says so (the bank does that for some early errors). Unlike
 //! mews, the callback hash is checked in every model and for every status.
 
-use std::collections::{BTreeMap, HashMap};
-
 use async_trait::async_trait;
 
 use crate::crypto::{ct_eq, random_alphanumeric, sha1_b64, sha256_b64};
 use crate::error::{Error, Result};
 use crate::gateway::{CallbackClaims, Gateway, ProviderKind};
 use crate::money::{Amount, Currency};
+use crate::secret::Secret;
 use crate::types::*;
 
-use super::xml::{decode_body, parse_xml, tag};
+use super::kit::{self, plain_amount, BankAnswer, Echo, Fields, Ids};
+use super::xml::tag;
+
+pub use crate::StoreType;
 
 pub const TEST_GATE_URL: &str = "https://vpostest.qnb.com.tr/Gateway/Default.aspx";
 pub const TEST_HOST_URL: &str = "https://vpostest.qnb.com.tr/Gateway/3DHost.aspx";
@@ -41,36 +43,14 @@ pub const PRODUCTION_GATE_URL: &str = "https://vpos.qnb.com.tr/Gateway/Default.a
 pub const PRODUCTION_HOST_URL: &str = "https://vpos.qnb.com.tr/Gateway/3DHost.aspx";
 pub const PRODUCTION_API_URL: &str = "https://vpos.qnb.com.tr/Gateway/XMLGate.aspx";
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub enum StoreType {
-    /// `3DModel`: you capture with an XML call after 3D Secure.
-    #[default]
-    ThreeD,
-    /// `3DPay`: the bank captures; the callback carries the result.
-    ThreeDPay,
-    /// `3DHost`: like `3DPay`, with the card entered on the bank's page.
-    ThreeDHost,
-}
-
-impl StoreType {
-    /// The bank's `SecureType` value.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            StoreType::ThreeD => "3DModel",
-            StoreType::ThreeDPay => "3DPay",
-            StoreType::ThreeDHost => "3DHost",
-        }
-    }
-}
-
 /// Credentials from the bank. `user_code`/`user_pass` are the *API* user.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct PayforConfig {
     pub merchant_id: String,
     pub user_code: String,
-    pub user_pass: String,
+    pub user_pass: Secret,
     /// The 3D Secure password ("MerchantPass").
-    pub store_key: String,
+    pub store_key: Secret,
     /// `5` for QNB.
     pub mbr_id: String,
     pub gate_url: String,
@@ -84,30 +64,13 @@ pub struct PayforConfig {
     pub allow_half_3d: bool,
 }
 
-impl std::fmt::Debug for PayforConfig {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("PayforConfig")
-            .field("merchant_id", &self.merchant_id)
-            .field("user_code", &self.user_code)
-            .field("user_pass", &"***")
-            .field("store_key", &"***")
-            .field("mbr_id", &self.mbr_id)
-            .field("gate_url", &self.gate_url)
-            .field("host_url", &self.host_url)
-            .field("api_url", &self.api_url)
-            .field("store_type", &self.store_type)
-            .field("allow_half_3d", &self.allow_half_3d)
-            .finish()
-    }
-}
-
 impl PayforConfig {
     /// QNB production URLs.
     pub fn new(
         merchant_id: impl Into<String>,
         user_code: impl Into<String>,
-        user_pass: impl Into<String>,
-        store_key: impl Into<String>,
+        user_pass: impl Into<Secret>,
+        store_key: impl Into<Secret>,
     ) -> Self {
         PayforConfig {
             merchant_id: merchant_id.into(),
@@ -127,8 +90,8 @@ impl PayforConfig {
     pub fn new_test(
         merchant_id: impl Into<String>,
         user_code: impl Into<String>,
-        user_pass: impl Into<String>,
-        store_key: impl Into<String>,
+        user_pass: impl Into<Secret>,
+        store_key: impl Into<Secret>,
     ) -> Self {
         let mut c = Self::new(merchant_id, user_code, user_pass, store_key);
         c.gate_url = TEST_GATE_URL.into();
@@ -143,15 +106,10 @@ impl PayforConfig {
     }
 }
 
+#[derive(Debug)]
 pub struct Payfor {
     config: PayforConfig,
     http: reqwest::Client,
-}
-
-impl std::fmt::Debug for Payfor {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Payfor").field("config", &self.config).finish()
-    }
 }
 
 // ---------------------------------------------------------------- hashes
@@ -160,7 +118,7 @@ impl std::fmt::Debug for Payfor {
 /// FailUrl + TxnType + InstallmentCount + Rnd + StoreKey))`. `parts` is those
 /// eight values in that order, exactly as posted.
 pub fn form_hash(parts: [&str; 8], store_key: &str) -> String {
-    sha1_b64(format!("{}{store_key}", parts.concat()).as_bytes())
+    kit::sha1_form_hash(parts, store_key)
 }
 
 /// Algorithm behind a callback `ResponseHash`.
@@ -192,18 +150,6 @@ pub fn response_hash(algo: HashAlgo, merchant_id: &str, store_key: &str, user_co
     }
 }
 
-/// `1`, `1.1`, `100.01`, `100`: the shortest dotted form, as mews prints PHP floats.
-// UNVERIFIED: the bank's rules for trailing zeros; this is the form mews sends
-// and hashes in production, so it is the safest choice.
-fn plain_amount(a: Amount) -> String {
-    let (major, minor) = (a.minor() / 100, a.minor() % 100);
-    match minor {
-        0 => major.to_string(),
-        m if m % 10 == 0 => format!("{major}.{}", m / 10),
-        m => format!("{major}.{m:02}"),
-    }
-}
-
 /// Parses a callback/response amount such as `1.01` (a comma is tolerated).
 fn parse_amount(s: &str) -> Option<Amount> {
     Amount::parse_rounded(&s.replace(',', ".")).ok()
@@ -219,16 +165,19 @@ fn installment_field(n: u8) -> String {
 
 // ---------------------------------------------------------------- XML API
 
+/// A parsed `PayforResponse`.
 #[derive(Debug, Default)]
-struct PayforResponse(HashMap<String, String>);
+struct PayforResponse(Fields);
 
 impl PayforResponse {
-    fn get(&self, k: &str) -> Option<String> {
-        self.0.get(k).map(|v| v.trim()).filter(|v| !v.is_empty()).map(Into::into)
+    fn get(&self, key: &str) -> Option<String> {
+        self.0.get(key)
     }
+}
 
+impl BankAnswer for PayforResponse {
     fn approved(&self) -> bool {
-        self.get("ProcReturnCode").as_deref() == Some("00")
+        self.0.is("ProcReturnCode", "00")
     }
 
     fn decline(&self) -> Decline {
@@ -236,7 +185,11 @@ impl PayforResponse {
     }
 
     fn raw(&self) -> serde_json::Value {
-        serde_json::to_value(&self.0).unwrap_or_default()
+        self.0.raw()
+    }
+
+    fn reference(&self) -> Option<String> {
+        self.0.first(&["TransId", "HostRefNum"])
     }
 }
 
@@ -270,7 +223,7 @@ impl Payfor {
             ("UserCode", c.user_code.clone()),
             ("OrderId", req.order_id.clone()),
             ("Lang", req.locale.as_str().to_ascii_uppercase()),
-            ("SecureType", c.store_type.as_str().into()),
+            ("SecureType", kit::secure_type(c.store_type).into()),
             ("TxnType", txn_type.into()),
             ("PurchAmount", amount),
             ("InstallmentCount", installment),
@@ -324,10 +277,6 @@ impl Payfor {
         }
     }
 
-    fn three_d_ok(&self, status: &str) -> bool {
-        status == "1" || (self.config.allow_half_3d && matches!(status, "2" | "3" | "4"))
-    }
-
     /// `<PayforRequest>` with the account block first, then `body`.
     fn request_xml(&self, body: &str, with_account: bool) -> String {
         let c = &self.config;
@@ -341,15 +290,7 @@ impl Payfor {
     }
 
     async fn call(&self, xml: String) -> Result<PayforResponse> {
-        let response = self
-            .http
-            .post(&self.config.api_url)
-            .header("Content-Type", "text/xml; charset=UTF-8")
-            .body(xml)
-            .send()
-            .await?;
-        let bytes = response.bytes().await?;
-        Ok(PayforResponse(parse_xml(&decode_body(&bytes))?))
+        Ok(PayforResponse(kit::post_xml(&self.http, &self.config.api_url, Some(kit::XML), xml).await?))
     }
 }
 
@@ -379,86 +320,57 @@ impl Gateway for Payfor {
     async fn complete_3ds(&self, cb: &Callback) -> Result<Payment> {
         // Checked first, in every model and whatever the 3D status says.
         self.verify_callback(cb)?;
-        let oid = cb.get("OrderId").unwrap_or_default().to_string();
-        let three_d = cb.get("3DStatus").unwrap_or_default();
-        let amount = cb.get("PurchAmount").and_then(parse_amount);
-        let currency = cb.get("Currency").and_then(Currency::from_code);
-        let installment = cb.get("InstallmentCount").and_then(|t| t.parse::<u8>().ok()).map(|n| n.max(1));
-        let declined = |code: Option<String>, message: Option<String>| Payment {
-            order_id: oid.clone(),
-            status: PaymentStatus::Declined,
-            amount,
-            currency,
-            installment,
-            provider_payment_id: None,
-            auth_code: None,
-            host_reference: None,
-            decline: Some(Decline { code, message }),
-            raw: callback_raw(cb),
+        let echo = Echo {
+            order_id: cb.get("OrderId").unwrap_or_default().to_string(),
+            amount: cb.get("PurchAmount").and_then(parse_amount),
+            currency: cb.get("Currency").and_then(Currency::from_code),
+            installment: cb.get("InstallmentCount").and_then(|t| t.parse::<u8>().ok()).map(|n| n.max(1)),
         };
+        let raw = kit::callback_raw(cb);
+        let filled = |key: &str| cb.get(key).filter(|v| !v.is_empty()).map(String::from);
+        let three_d = cb.get("3DStatus").unwrap_or_default();
 
-        if !self.three_d_ok(three_d) {
-            let message = cb
-                .get("ErrMsg")
-                .filter(|m| !m.is_empty())
-                .map(Into::into)
-                .or_else(|| Some(md_status_message(three_d).into()));
-            let code = cb.get("ProcReturnCode").filter(|c| !c.is_empty()).map(Into::into);
-            return Ok(declined(code.or_else(|| Some(format!("3DStatus={three_d}"))), message));
+        if !kit::md_status_ok(three_d, self.config.allow_half_3d) {
+            let decline = Decline {
+                code: filled("ProcReturnCode").or_else(|| Some(format!("3DStatus={three_d}"))),
+                message: kit::md_status_decline(three_d, cb.get("ErrMsg")).message,
+            };
+            return Ok(echo.declined(decline, None, raw));
         }
 
         match self.config.store_type {
             StoreType::ThreeDPay | StoreType::ThreeDHost => {
                 if cb.get("ProcReturnCode") != Some("00") {
-                    return Ok(declined(
-                        cb.get("ProcReturnCode").map(Into::into),
-                        cb.get("ErrMsg").filter(|m| !m.is_empty()).map(Into::into),
-                    ));
+                    let decline = Decline { code: cb.get("ProcReturnCode").map(Into::into), message: filled("ErrMsg") };
+                    return Ok(echo.declined(decline, None, raw));
                 }
-                Ok(Payment {
-                    order_id: oid.clone(),
-                    status: PaymentStatus::Approved,
-                    amount,
-                    currency,
-                    installment,
-                    provider_payment_id: None,
-                    auth_code: cb.get("AuthCode").filter(|s| !s.is_empty()).map(Into::into),
-                    host_reference: cb.get("HostRefNum").filter(|s| !s.is_empty()).map(Into::into),
-                    decline: None,
-                    raw: callback_raw(cb),
-                })
+                let ids = Ids { auth_code: filled("AuthCode"), host_reference: filled("HostRefNum"), ..Ids::default() };
+                Ok(echo.approved(PaymentStatus::Approved, ids, raw))
             }
             StoreType::ThreeD => {
                 // `RequestGuid` is `0` in error callbacks and valid for one use.
-                let guid = cb.get("RequestGuid").filter(|g| !g.is_empty() && *g != "0");
-                let Some(guid) = guid else {
-                    return Ok(declined(
-                        cb.get("ProcReturnCode").map(Into::into),
-                        Some("callback has no RequestGuid".into()),
-                    ));
+                let Some(guid) = filled("RequestGuid").filter(|g| g != "0") else {
+                    let decline = Decline {
+                        code: cb.get("ProcReturnCode").map(Into::into),
+                        message: Some("callback has no RequestGuid".into()),
+                    };
+                    return Ok(echo.declined(decline, None, raw));
                 };
                 let body = [
-                    tag("RequestGuid", guid),
+                    tag("RequestGuid", &guid),
                     tag("UserCode", &self.config.user_code),
                     tag("UserPass", &self.config.user_pass),
-                    tag("OrderId", &oid),
+                    tag("OrderId", &echo.order_id),
                     tag("SecureType", "3DModelPayment"),
                 ]
                 .concat();
                 let r = self.call(self.request_xml(&body, false)).await?;
-                let approved = r.approved();
-                Ok(Payment {
-                    order_id: oid.clone(),
-                    status: if approved { PaymentStatus::Approved } else { PaymentStatus::Declined },
-                    amount,
-                    currency,
-                    installment,
+                let ids = Ids {
                     provider_payment_id: r.get("TransId"),
                     auth_code: r.get("AuthCode"),
                     host_reference: r.get("HostRefNum"),
-                    decline: (!approved).then(|| r.decline()),
-                    raw: r.raw(),
-                })
+                };
+                Ok(echo.after_answer(PaymentStatus::Approved, &r, ids))
             }
         }
     }
@@ -499,11 +411,7 @@ impl Gateway for Payfor {
         .concat();
         let r = self.call(self.request_xml(&body, true)).await?;
         if !r.approved() {
-            let d = r.decline();
-            return Err(Error::provider(
-                d.code.unwrap_or_default(),
-                d.message.unwrap_or_else(|| "order not found".into()),
-            ));
+            return Err(kit::lookup_error(r.decline()));
         }
         let amount = r.get("PurchAmount").as_deref().and_then(parse_amount);
         let refunded = r.get("RefundedAmount").as_deref().and_then(parse_amount).filter(|a| *a != Amount::ZERO);
@@ -537,35 +445,16 @@ impl Gateway for Payfor {
 
 impl Payfor {
     async fn operation(&self, order_id: &str, body: &str) -> Result<OperationResult> {
-        let r = self.call(self.request_xml(body, true)).await?;
-        let ok = r.approved();
-        Ok(OperationResult {
-            success: ok,
-            order_id: order_id.to_string(),
-            reference: r.get("TransId").or_else(|| r.get("HostRefNum")),
-            decline: (!ok).then(|| r.decline()),
-            raw: r.raw(),
-        })
+        Ok(self.call(self.request_xml(body, true)).await?.into_operation(order_id))
     }
 }
 
-fn callback_raw(cb: &Callback) -> serde_json::Value {
-    // Banks do not echo the PAN, but drop anything card-like just in case.
-    let safe: BTreeMap<&String, &String> = cb
-        .fields
-        .iter()
-        .filter(|(k, _)| !matches!(k.to_ascii_lowercase().as_str(), "pan" | "cvv2" | "expiry" | "cardholdername"))
-        .collect();
-    serde_json::to_value(safe).unwrap_or_default()
-}
-
-/// Meaning of a PayFor `3DStatus`.
+/// Meaning of a PayFor `3DStatus`: the shared table, where `-1` also means the
+/// authentication failed.
 pub fn md_status_message(status: &str) -> &'static str {
     match status {
-        "1" => "3D Secure authentication succeeded",
-        "2" | "3" | "4" => "Half 3D Secure: card or issuer not enrolled",
-        "-1" | "0" => "3D Secure authentication failed",
-        _ => "3D Secure was not completed",
+        "-1" => kit::md_status_message("0"),
+        other => kit::md_status_message(other),
     }
 }
 
@@ -635,9 +524,15 @@ mod tests {
     }
 
     #[test]
+    fn md_status_meanings() {
+        assert_eq!(md_status_message("-1"), md_status_message("0"));
+        assert!(md_status_message("3").contains("Half"));
+    }
+
+    #[test]
     fn parses_response_with_whitespace() {
         let xml = "<?xml version=\"1.0\"?>\r\n<PayforResponse>\r\n  <ProcReturnCode>00</ProcReturnCode>\r\n  <ErrMsg>Onayland\u{131}</ErrMsg>\r\n  <AuthCode></AuthCode>\r\n</PayforResponse>";
-        let r = PayforResponse(parse_xml(xml).unwrap());
+        let r = PayforResponse(super::super::xml::parse_xml(xml).unwrap().into());
         assert!(r.approved());
         assert_eq!(r.get("ErrMsg").as_deref(), Some("Onayland\u{131}"));
         assert_eq!(r.get("AuthCode"), None);

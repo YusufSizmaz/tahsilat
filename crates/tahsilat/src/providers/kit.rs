@@ -7,7 +7,8 @@ use std::collections::{BTreeMap, HashMap};
 use serde_json::Value;
 
 use crate::error::{Error, Result};
-use crate::types::{Callback, Decline, OperationResult};
+use crate::money::{Amount, Currency};
+use crate::types::{Callback, Decline, OperationResult, Payment, PaymentStatus, StoreType};
 
 // ---- 3D Secure --------------------------------------------------------------
 
@@ -71,6 +72,7 @@ const CARD_FIELDS: &[&str] = &[
     "expirydate",
     "expiry",
     "cc_owner",
+    "cardholdername",
 ];
 
 /// The callback as JSON for `Payment::raw`, with card fields removed.
@@ -190,6 +192,103 @@ pub(crate) fn required_reference<'a>(id: &'a Option<String>, provider: &str, wha
         .ok_or_else(|| Error::Validation(format!("{provider} {what} need provider_payment_id")))
 }
 
+// ---- shared by bank gateways (A) ----
+
+/// What a 3D callback tells about the payment, whatever happens next. Every
+/// bank gateway builds its [`Payment`]s from this, so the declined and
+/// approved shapes are written once.
+pub(crate) struct Echo {
+    pub(crate) order_id: String,
+    pub(crate) amount: Option<Amount>,
+    pub(crate) currency: Option<Currency>,
+    pub(crate) installment: Option<u8>,
+}
+
+/// The ids a bank reports for an approved operation.
+#[derive(Default)]
+pub(crate) struct Ids {
+    pub(crate) provider_payment_id: Option<String>,
+    pub(crate) auth_code: Option<String>,
+    pub(crate) host_reference: Option<String>,
+}
+
+impl Echo {
+    /// A declined payment; `provider_payment_id` is kept when the bank sent one.
+    pub(crate) fn declined(&self, decline: Decline, provider_payment_id: Option<String>, raw: Value) -> Payment {
+        Payment {
+            amount: self.amount,
+            currency: self.currency,
+            installment: self.installment,
+            provider_payment_id,
+            ..Payment::declined(&self.order_id, decline, raw)
+        }
+    }
+
+    /// An approved payment in state `status` (`Approved` or `Authorized`).
+    pub(crate) fn approved(&self, status: PaymentStatus, ids: Ids, raw: Value) -> Payment {
+        Payment {
+            order_id: self.order_id.clone(),
+            status,
+            amount: self.amount,
+            currency: self.currency,
+            installment: self.installment,
+            provider_payment_id: ids.provider_payment_id,
+            auth_code: ids.auth_code,
+            host_reference: ids.host_reference,
+            decline: None,
+            raw,
+        }
+    }
+
+    /// The payment a server-to-server capture answered: `status` when the bank
+    /// approved it, otherwise a decline carrying the bank's reason.
+    pub(crate) fn after_answer(&self, status: PaymentStatus, answer: &impl BankAnswer, ids: Ids) -> Payment {
+        if answer.approved() {
+            self.approved(status, ids, answer.raw())
+        } else {
+            Payment {
+                auth_code: ids.auth_code,
+                host_reference: ids.host_reference,
+                ..self.declined(answer.decline(), ids.provider_payment_id, answer.raw())
+            }
+        }
+    }
+}
+
+/// `1`, `1.1`, `100.01`, `100`: the shortest dotted form, as PHP prints floats,
+/// which is how the reference integrations (mews/pos) send and hash amounts.
+// UNVERIFIED: the banks' rules for trailing zeros; this is the form mews sends
+// and hashes in production, so it is the safest choice.
+pub(crate) fn plain_amount(a: Amount) -> String {
+    let (major, minor) = (a.minor() / 100, a.minor() % 100);
+    match minor {
+        0 => major.to_string(),
+        m if m % 10 == 0 => format!("{major}.{}", m / 10),
+        m => format!("{major}.{m:02}"),
+    }
+}
+
+/// `base64(sha1(parts… + secret))`: the 3D form hash of PayFor and InterPos,
+/// over the eight posted values `[merchant, order, amount, ok url, fail url,
+/// txn type, installment, rnd]`.
+pub(crate) fn sha1_form_hash(parts: [&str; 8], secret: &str) -> String {
+    crate::crypto::sha1_b64(format!("{}{secret}", parts.concat()).as_bytes())
+}
+
+/// The `SecureType` value PayFor and InterPos share for each payment model.
+pub(crate) fn secure_type(store_type: StoreType) -> &'static str {
+    match store_type {
+        StoreType::ThreeD => "3DModel",
+        StoreType::ThreeDPay => "3DPay",
+        StoreType::ThreeDHost => "3DHost",
+    }
+}
+
+/// The error for a status inquiry the bank did not approve.
+pub(crate) fn lookup_error(decline: Decline) -> Error {
+    Error::provider(decline.code.unwrap_or_default(), decline.message.unwrap_or_else(|| "order not found".into()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -204,7 +303,8 @@ mod tests {
 
     #[test]
     fn card_fields_never_reach_raw() {
-        let cb: Callback = [("Pan", "4111"), ("CV2", "123"), ("oid", "O1"), ("Number", "md-token")].into_iter().collect();
+        let cb: Callback =
+            [("Pan", "4111"), ("CV2", "123"), ("oid", "O1"), ("Number", "md-token")].into_iter().collect();
         let raw = callback_raw(&cb);
         assert_eq!(raw["oid"], "O1");
         assert_eq!(raw["Number"], "md-token", "NestPay's `Number` is the MD token, not a PAN");
@@ -213,7 +313,8 @@ mod tests {
 
     #[test]
     fn fields_trim_and_fall_back() {
-        let f: Fields = HashMap::from([("a".to_string(), " ".to_string()), ("b".to_string(), " 7 ".to_string())]).into();
+        let f: Fields =
+            HashMap::from([("a".to_string(), " ".to_string()), ("b".to_string(), " 7 ".to_string())]).into();
         assert_eq!(f.get("a"), None);
         assert_eq!(f.first(&["a", "b"]).as_deref(), Some("7"));
         assert!(f.is("b", "7"));
