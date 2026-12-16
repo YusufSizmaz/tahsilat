@@ -110,12 +110,18 @@ impl PayflexConfig {
     }
 }
 
-#[derive(Debug)]
 pub struct Payflex {
     config: PayflexConfig,
     http: reqwest::Client,
     /// Enrollment ids already sent to provision (replay guard).
     consumed: Mutex<HashSet<String>>,
+}
+
+/// Only the config: the replay-guard ids are bank references and stay out of logs.
+impl std::fmt::Debug for Payflex {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Payflex").field("config", &self.config).finish_non_exhaustive()
+    }
 }
 
 /// What `start_3ds` hands back to `complete_3ds_resumed`. Holds the card.
