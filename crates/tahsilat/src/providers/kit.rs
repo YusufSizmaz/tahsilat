@@ -72,6 +72,7 @@ const CARD_FIELDS: &[&str] = &[
     "expirydate",
     "expiry",
     "cc_owner",
+    "expsign",
     "cardholdername",
 ];
 

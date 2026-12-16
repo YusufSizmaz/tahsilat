@@ -2,3 +2,6 @@
 *.local.toml
 .env
 tahsilat.toml
+
+# Claude Code agent worktrees
+/.claude/

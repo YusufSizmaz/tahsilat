@@ -1,7 +1,7 @@
 [package]
 name = "tahsilat"
 description = "One API for Turkish payments: iyzico, PayTR and bank virtual POS (NestPay, Garanti, Yapı Kredi PosNet, VakıfBank PayFlex, QNB PayFor, DenizBank InterPos) with 3D Secure, hosted pages and pre-authorization."
-readme = "../../README.md"
+readme = "../../README.en.md"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
