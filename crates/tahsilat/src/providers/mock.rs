@@ -12,24 +12,21 @@ use crate::crypto::{ct_eq, hmac_sha256_hex};
 use crate::error::{Error, Result};
 use crate::gateway::{CallbackClaims, Gateway, ProviderKind};
 use crate::money::{Amount, Currency};
+use crate::providers::kit;
+use crate::secret::Secret;
 use crate::types::*;
 
 pub const DECLINED_CARD: &str = "4000000000000002";
 
+#[derive(Debug)]
 pub struct Mock {
-    secret: String,
-}
-
-impl std::fmt::Debug for Mock {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Mock")
-    }
+    secret: Secret,
 }
 
 impl Mock {
     /// `secret` signs the simulated bank responses.
     pub fn new(secret: impl Into<String>) -> Self {
-        Mock { secret: secret.into() }
+        Mock { secret: Secret::new(secret) }
     }
 
     fn sign(&self, order_id: &str, amount: &str, currency: &str, outcome: &str) -> String {
@@ -89,6 +86,27 @@ impl Mock {
     }
 }
 
+/// The session for a rendered mock bank page.
+fn html_session(order_id: &str, html: String) -> ThreeDsSession {
+    ThreeDsSession {
+        order_id: order_id.to_string(),
+        provider_payment_id: Some(format!("mock_{order_id}")),
+        next_action: NextAction::Html { html },
+        resume: None,
+    }
+}
+
+/// The mock bank always accepts capture, refund and cancel.
+fn succeeded(operation: &str, order_id: &str) -> OperationResult {
+    OperationResult {
+        success: true,
+        order_id: order_id.to_string(),
+        reference: Some(format!("mock_{operation}_{order_id}")),
+        decline: None,
+        raw: serde_json::Value::Null,
+    }
+}
+
 /// What the simulated bank page shows.
 struct Page<'a> {
     order_id: &'a str,
@@ -114,22 +132,12 @@ impl Gateway for Mock {
 
     async fn start_3ds(&self, req: &PaymentRequest) -> Result<ThreeDsSession> {
         req.validate()?;
-        Ok(ThreeDsSession {
-            order_id: req.order_id.clone(),
-            provider_payment_id: Some(format!("mock_{}", req.order_id)),
-            next_action: NextAction::Html { html: self.bank_page(req, false) },
-            resume: None,
-        })
+        Ok(html_session(&req.order_id, self.bank_page(req, false)))
     }
 
     async fn start_3ds_preauth(&self, req: &PaymentRequest) -> Result<ThreeDsSession> {
         req.validate()?;
-        Ok(ThreeDsSession {
-            order_id: req.order_id.clone(),
-            provider_payment_id: Some(format!("mock_{}", req.order_id)),
-            next_action: NextAction::Html { html: self.bank_page(req, true) },
-            resume: None,
-        })
+        Ok(html_session(&req.order_id, self.bank_page(req, true)))
     }
 
     async fn start_hosted(&self, req: &HostedRequest) -> Result<ThreeDsSession> {
@@ -144,22 +152,11 @@ impl Gateway for Mock {
             always_declined: false,
             preauth: false,
         };
-        Ok(ThreeDsSession {
-            order_id: req.order_id.clone(),
-            provider_payment_id: Some(format!("mock_{}", req.order_id)),
-            next_action: NextAction::Html { html: self.render(&page) },
-            resume: None,
-        })
+        Ok(html_session(&req.order_id, self.render(&page)))
     }
 
     async fn capture(&self, req: &CaptureRequest) -> Result<OperationResult> {
-        Ok(OperationResult {
-            success: true,
-            order_id: req.order_id.clone(),
-            reference: Some(format!("mock_capture_{}", req.order_id)),
-            decline: None,
-            raw: serde_json::Value::Null,
-        })
+        Ok(succeeded("capture", &req.order_id))
     }
 
     async fn complete_3ds(&self, cb: &Callback) -> Result<Payment> {
@@ -186,28 +183,16 @@ impl Gateway for Mock {
             host_reference: approved.then(|| format!("RRN{}", &cb.fields["signature"][..9]).to_uppercase()),
             decline: (!approved)
                 .then(|| Decline { code: Some("51".into()), message: Some("Insufficient funds (mock)".into()) }),
-            raw: serde_json::to_value(&cb.fields).unwrap_or_default(),
+            raw: kit::callback_raw(cb),
         })
     }
 
     async fn refund(&self, req: &RefundRequest) -> Result<OperationResult> {
-        Ok(OperationResult {
-            success: true,
-            order_id: req.order_id.clone(),
-            reference: Some(format!("mock_refund_{}", req.order_id)),
-            decline: None,
-            raw: serde_json::Value::Null,
-        })
+        Ok(succeeded("refund", &req.order_id))
     }
 
     async fn cancel(&self, req: &CancelRequest) -> Result<OperationResult> {
-        Ok(OperationResult {
-            success: true,
-            order_id: req.order_id.clone(),
-            reference: Some(format!("mock_cancel_{}", req.order_id)),
-            decline: None,
-            raw: serde_json::Value::Null,
-        })
+        Ok(succeeded("cancel", &req.order_id))
     }
 
     async fn status(&self, _req: &StatusRequest) -> Result<Payment> {
@@ -269,6 +254,11 @@ mod tests {
 
         let no = mock.complete_3ds(&extract_form(&html, "declined")).await.unwrap();
         assert_eq!(no.status, PaymentStatus::Declined);
+    }
+
+    #[test]
+    fn debug_never_prints_the_secret() {
+        assert!(!format!("{:?}", Mock::new("s3cret-value")).contains("s3cret-value"));
     }
 
     #[tokio::test]

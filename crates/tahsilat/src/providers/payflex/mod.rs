@@ -31,7 +31,9 @@
 //! Not implemented (future work): Common Payment (CP, hosted page, SHA-1
 //! `HashedData`) and non-3D / capture (`Auth` + `Capture`) flows.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+mod banks;
+
+use std::collections::HashSet;
 use std::sync::Mutex;
 
 use async_trait::async_trait;
@@ -42,76 +44,20 @@ use crate::crypto::{ct_eq, random_alphanumeric};
 use crate::error::{Error, Result};
 use crate::gateway::{CallbackClaims, Gateway, ProviderKind};
 use crate::money::{Amount, Currency};
+use crate::secret::Secret;
 use crate::types::*;
 
-use super::xml::{decode_body, parse_xml, tag};
+use super::kit::{self, BankAnswer, Fields};
+use super::xml::tag;
 
-pub const TEST_ENROLLMENT_URL: &str = "https://3dsecuretest.vakifbank.com.tr:4443/MPIAPI/MPI_Enrollment.aspx";
-pub const TEST_VPOS_URL: &str = "https://onlineodemetest.vakifbank.com.tr:4443/VposService/v3/Vposreq.aspx";
-pub const TEST_SEARCH_URL: &str = "https://onlineodemetest.vakifbank.com.tr:4443/UIService/Search.aspx";
-
-/// Banks that run the PayFlex MPI/VPOS platform.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Bank {
-    /// VakıfBank's test environment (the bank issues the test merchant).
-    VakifbankTest,
-    Vakifbank,
-    /// UNVERIFIED: hosts guessed by analogy with VakıfBank's, not taken from a source.
-    Ziraat,
-    /// UNVERIFIED: hosts guessed by analogy with VakıfBank's, not taken from a source.
-    Isbank,
-}
-
-/// `(MPI enrollment URL, VPOS URL, search URL)`.
-#[derive(Clone, Copy, Debug)]
-pub struct Urls {
-    pub enrollment: &'static str,
-    pub vpos: &'static str,
-    pub search: &'static str,
-}
-
-impl Bank {
-    pub fn urls(self) -> Urls {
-        match self {
-            Bank::VakifbankTest => {
-                Urls { enrollment: TEST_ENROLLMENT_URL, vpos: TEST_VPOS_URL, search: TEST_SEARCH_URL }
-            }
-            Bank::Vakifbank => Urls {
-                enrollment: "https://3dsecure.vakifbank.com.tr:4443/MPIAPI/MPI_Enrollment.aspx",
-                vpos: "https://onlineodeme.vakifbank.com.tr:4443/VposService/v3/Vposreq.aspx",
-                search: "https://onlineodeme.vakifbank.com.tr:4443/UIService/Search.aspx",
-            },
-            // UNVERIFIED: the Ziraat and İşbank hosts below are guesses; confirm with the bank.
-            Bank::Ziraat => Urls {
-                enrollment: "https://3dsecure.ziraatbank.com.tr:4443/MPIAPI/MPI_Enrollment.aspx",
-                vpos: "https://onlineodeme.ziraatbank.com.tr:4443/VposService/v3/Vposreq.aspx",
-                search: "https://onlineodeme.ziraatbank.com.tr:4443/UIService/Search.aspx",
-            },
-            Bank::Isbank => Urls {
-                enrollment: "https://3dsecure.isbank.com.tr:4443/MPIAPI/MPI_Enrollment.aspx",
-                vpos: "https://onlineodeme.isbank.com.tr:4443/VposService/v3/Vposreq.aspx",
-                search: "https://onlineodeme.isbank.com.tr:4443/UIService/Search.aspx",
-            },
-        }
-    }
-
-    pub fn from_name(name: &str) -> Option<Bank> {
-        Some(match name.to_ascii_lowercase().replace(['-', '_', ' '], "").as_str() {
-            "vakifbanktest" | "test" => Bank::VakifbankTest,
-            "vakifbank" | "vakif" => Bank::Vakifbank,
-            "ziraat" | "ziraatbank" => Bank::Ziraat,
-            "isbank" | "isbankasi" => Bank::Isbank,
-            _ => return None,
-        })
-    }
-}
+pub use self::banks::{Bank, Urls, TEST_ENROLLMENT_URL, TEST_SEARCH_URL, TEST_VPOS_URL};
 
 /// Credentials from the bank. `password` is the VPOS/MPI *API* password.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct PayflexConfig {
     /// 15 characters, e.g. `000000000111111`.
     pub merchant_id: String,
-    pub password: String,
+    pub password: Secret,
     /// 8 characters, e.g. `VP999999`.
     pub terminal_no: String,
     /// `0` standard, `1` main dealer, `2` sub dealer.
@@ -129,23 +75,6 @@ pub struct PayflexConfig {
     pub server_ip: String,
 }
 
-impl std::fmt::Debug for PayflexConfig {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("PayflexConfig")
-            .field("merchant_id", &self.merchant_id)
-            .field("password", &"***")
-            .field("terminal_no", &self.terminal_no)
-            .field("merchant_type", &self.merchant_type)
-            .field("sub_merchant_id", &self.sub_merchant_id)
-            .field("enrollment_url", &self.enrollment_url)
-            .field("vpos_url", &self.vpos_url)
-            .field("search_url", &self.search_url)
-            .field("allow_half_3d", &self.allow_half_3d)
-            .field("server_ip", &self.server_ip)
-            .finish()
-    }
-}
-
 impl PayflexConfig {
     pub fn new(
         bank: Bank,
@@ -156,7 +85,7 @@ impl PayflexConfig {
         let urls = bank.urls();
         PayflexConfig {
             merchant_id: merchant_id.into(),
-            password: password.into(),
+            password: Secret::new(password),
             terminal_no: terminal_no.into(),
             merchant_type: 0,
             sub_merchant_id: None,
@@ -181,17 +110,12 @@ impl PayflexConfig {
     }
 }
 
+#[derive(Debug)]
 pub struct Payflex {
     config: PayflexConfig,
     http: reqwest::Client,
     /// Enrollment ids already sent to provision (replay guard).
     consumed: Mutex<HashSet<String>>,
-}
-
-impl std::fmt::Debug for Payflex {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Payflex").field("config", &self.config).finish()
-    }
 }
 
 /// What `start_3ds` hands back to `complete_3ds_resumed`. Holds the card.
@@ -213,36 +137,27 @@ struct Resume {
 
 const BAD_RESUME: &str = "PayFlex resume state is invalid";
 
-/// Response (or callback) fields as a flat map. Never holds card data.
-#[derive(Debug, Default)]
-struct Fields(HashMap<String, String>);
+/// A VPOS answer: `ResultCode 0000` is the only proof of payment.
+#[derive(Debug)]
+struct VposAnswer(Fields);
 
-impl Fields {
-    fn get(&self, k: &str) -> Option<String> {
-        self.0.get(k).filter(|v| !v.is_empty()).cloned()
-    }
-
-    fn raw(&self) -> serde_json::Value {
-        scrub(self.0.iter().map(|(k, v)| (k.as_str(), v.as_str())))
-    }
-
+impl BankAnswer for VposAnswer {
     fn approved(&self) -> bool {
-        self.get("ResultCode").as_deref() == Some("0000")
+        self.0.is("ResultCode", "0000")
     }
 
     fn decline(&self) -> Decline {
-        Decline { code: self.get("ResultCode"), message: self.get("ResultDetail") }
+        Decline { code: self.0.get("ResultCode"), message: self.0.get("ResultDetail") }
     }
-}
 
-/// Drops anything card-like before a map is exposed in `Payment::raw`.
-fn scrub<'a>(fields: impl Iterator<Item = (&'a str, &'a str)>) -> serde_json::Value {
-    let safe: BTreeMap<&str, &str> = fields
-        .filter(|(k, _)| {
-            !matches!(k.to_ascii_lowercase().as_str(), "pan" | "cvv" | "cv2" | "expiry" | "expirydate" | "expsign")
-        })
-        .collect();
-    serde_json::to_value(safe).unwrap_or_default()
+    /// Passes through the card-field filter even though VPOS never echoes cards.
+    fn raw(&self) -> serde_json::Value {
+        kit::callback_raw(&self.0 .0.iter().collect())
+    }
+
+    fn reference(&self) -> Option<String> {
+        self.0.get("TransactionId")
+    }
 }
 
 fn brand_name(pan: &str) -> Option<&'static str> {
@@ -269,17 +184,9 @@ impl Payflex {
         Payflex { config, http, consumed: Mutex::new(HashSet::new()) }
     }
 
-    async fn post_form(&self, url: &str, body: String) -> Result<Fields> {
-        let response =
-            self.http.post(url).header("Content-Type", "application/x-www-form-urlencoded").body(body).send().await?;
-        let bytes = response.bytes().await?;
-        Ok(Fields(parse_xml(&decode_body(&bytes))?))
-    }
-
     /// `prmstr=<percent-encoded XML>`.
     async fn post_prmstr(&self, url: &str, xml: &str) -> Result<Fields> {
-        let body = url::form_urlencoded::Serializer::new(String::new()).append_pair("prmstr", xml).finish();
-        self.post_form(url, body).await
+        kit::post_xml(&self.http, url, Some(kit::FORM), kit::form_body([("prmstr", Some(xml))])).await
     }
 
     /// `VposRequest` envelope. UNVERIFIED: no XML declaration, like mews/pos;
@@ -296,34 +203,102 @@ impl Payflex {
     fn enrollment_body(&self, req: &PaymentRequest, enroll_id: &str) -> String {
         // UNVERIFIED: amounts of 1000 and above are sent as `1000.00` like mews/pos;
         // the bank doc oddly says "no dot above 3 digits".
-        let mut s = url::form_urlencoded::Serializer::new(String::new());
-        s.append_pair("MerchantId", &self.config.merchant_id)
-            .append_pair("MerchantPassword", &self.config.password)
-            .append_pair("MerchantType", &self.config.merchant_type.to_string())
-            .append_pair("PurchaseAmount", &req.amount.to_decimal_string())
-            .append_pair("VerifyEnrollmentRequestId", enroll_id)
-            .append_pair("Currency", req.currency.iso_numeric())
-            .append_pair("SuccessUrl", &req.callback_url)
-            .append_pair("FailureUrl", &req.callback_url)
-            .append_pair("Pan", &req.card.number)
-            .append_pair("ExpiryDate", &format!("{}{}", req.card.year_2(), req.card.month_2()));
-        if let Some(brand) = brand_name(&req.card.number) {
-            s.append_pair("BrandName", brand);
-        }
-        s.append_pair("IsRecurring", "false");
+        let amount = req.amount.to_decimal_string();
+        let expiry = format!("{}{}", req.card.year_2(), req.card.month_2());
+        let merchant_type = self.config.merchant_type.to_string();
         // 0 and 1 are rejected by the MPI, so they are omitted.
-        if req.installment >= 2 {
-            s.append_pair("InstallmentCount", &req.installment.to_string());
+        let installment = (req.installment >= 2).then(|| req.installment.to_string());
+        let sub_merchant = self.config.sub_merchant_id.as_deref().filter(|_| self.config.merchant_type == 2);
+        kit::form_body([
+            ("MerchantId", Some(self.config.merchant_id.as_str())),
+            ("MerchantPassword", Some(self.config.password.expose())),
+            ("MerchantType", Some(merchant_type.as_str())),
+            ("PurchaseAmount", Some(amount.as_str())),
+            ("VerifyEnrollmentRequestId", Some(enroll_id)),
+            ("Currency", Some(req.currency.iso_numeric())),
+            ("SuccessUrl", Some(req.callback_url.as_str())),
+            ("FailureUrl", Some(req.callback_url.as_str())),
+            ("Pan", Some(req.card.number.as_str())),
+            ("ExpiryDate", Some(expiry.as_str())),
+            ("BrandName", brand_name(&req.card.number)),
+            ("IsRecurring", Some("false")),
+            ("InstallmentCount", installment.as_deref()),
+            ("SubMerchantId", sub_merchant),
+            // UNVERIFIED echo: the doc says SessionInfo (<= 500 chars) comes back in the
+            // callback; it lets `callback_claims` name the order. It is untrusted either way.
+            ("SessionInfo", Some(req.order_id.as_str())),
+        ])
+    }
+
+    /// Binds the unsigned callback to the session we started: every value it
+    /// echoes must be ours. Amount and currency are mandatory when the payment
+    /// is about to go through.
+    fn bind_callback(&self, cb: &Callback, st: &Resume, proceed: bool) -> Result<()> {
+        let enroll = cb.get("VerifyEnrollmentRequestId").unwrap_or_default();
+        if !ct_eq(enroll, &st.enroll_id) {
+            return Err(Error::InvalidSignature("PayFlex VerifyEnrollmentRequestId does not match the session"));
         }
-        if self.config.merchant_type == 2 {
-            if let Some(sub) = &self.config.sub_merchant_id {
-                s.append_pair("SubMerchantId", sub);
+        if cb.get("MerchantId").is_some_and(|m| !m.is_empty() && m != self.config.merchant_id) {
+            return Err(Error::InvalidSignature("PayFlex callback MerchantId does not match"));
+        }
+        if cb.get("SessionInfo").is_some_and(|s| !s.is_empty() && s != st.order_id) {
+            return Err(Error::InvalidSignature("PayFlex callback order id does not match the session"));
+        }
+        if let Some(a) = cb.get("PurchAmount").filter(|a| !a.is_empty() || proceed) {
+            if a.trim().parse::<u64>().ok() != Some(st.amount_minor) {
+                return Err(Error::InvalidSignature("PayFlex callback amount does not match the session"));
             }
+        } else if proceed {
+            return Err(Error::InvalidSignature("PayFlex callback has no PurchAmount"));
         }
-        // UNVERIFIED echo: the doc says SessionInfo (<= 500 chars) comes back in the
-        // callback; it lets `callback_claims` name the order. It is untrusted either way.
-        s.append_pair("SessionInfo", &req.order_id);
-        s.finish()
+        if let Some(c) = cb.get("PurchCurrency").filter(|c| !c.is_empty() || proceed) {
+            if c != st.currency {
+                return Err(Error::InvalidSignature("PayFlex callback currency does not match the session"));
+            }
+        } else if proceed {
+            return Err(Error::InvalidSignature("PayFlex callback has no PurchCurrency"));
+        }
+        if installment_of(cb) != st.installment {
+            return Err(Error::InvalidSignature("PayFlex callback installment does not match the session"));
+        }
+        Ok(())
+    }
+
+    /// Whether a callback `Status` lets the payment go on to VPOS.
+    fn proceeds(&self, status: &str) -> bool {
+        status == "Y" || (status == "A" && self.config.allow_half_3d)
+    }
+
+    /// The VPOS `Sale` elements: the card comes from the resume state and the
+    /// amount always from there too, never from the browser.
+    fn sale_fields(&self, st: &Resume, eci: &str, cavv: &str) -> Vec<String> {
+        let mut fields = vec![
+            tag("TerminalNo", &self.config.terminal_no),
+            tag("TransactionType", "Sale"),
+            tag("TransactionId", &st.order_id),
+            tag("CurrencyAmount", &Amount::from_minor(st.amount_minor).to_decimal_string()),
+            tag("CurrencyCode", &st.currency),
+        ];
+        if !eci.is_empty() {
+            fields.push(tag("ECI", eci));
+        }
+        if !cavv.is_empty() {
+            fields.push(tag("CAVV", cavv));
+        }
+        fields.extend([
+            tag("MpiTransactionId", &st.enroll_id),
+            tag("OrderId", &st.order_id),
+            tag("ClientIp", &st.client_ip),
+            tag("TransactionDeviceSource", "0"),
+            tag("CardHoldersName", &st.holder),
+            tag("Cvv", &st.cvv),
+            tag("Pan", &st.pan),
+            tag("Expiry", &st.expiry),
+        ]);
+        if st.installment >= 2 {
+            fields.push(tag("NumberOfInstallments", &st.installment.to_string()));
+        }
+        fields
     }
 
     fn consume(&self, enroll_id: &str) -> bool {
@@ -360,7 +335,13 @@ impl Gateway for Payflex {
     async fn start_3ds(&self, req: &PaymentRequest) -> Result<ThreeDsSession> {
         req.validate()?;
         let enroll_id = random_alphanumeric(24).to_ascii_uppercase();
-        let r = self.post_form(&self.config.enrollment_url, self.enrollment_body(req, &enroll_id)).await?;
+        let r = kit::post_xml(
+            &self.http,
+            &self.config.enrollment_url,
+            Some(kit::FORM),
+            self.enrollment_body(req, &enroll_id),
+        )
+        .await?;
 
         if let Some(echoed) = r.get("VerifyEnrollmentRequestId") {
             if !ct_eq(&echoed, &enroll_id) {
@@ -420,62 +401,29 @@ impl Gateway for Payflex {
         let resume = resume.ok_or_else(|| Error::Validation("PayFlex needs the resume state from start_3ds".into()))?;
         let st: Resume = serde_json::from_str(&resume.0).map_err(|_| Error::Validation(BAD_RESUME.into()))?;
 
-        // Bind the unsigned callback to the session we started.
-        let enroll = cb.get("VerifyEnrollmentRequestId").unwrap_or_default();
-        if !ct_eq(enroll, &st.enroll_id) {
-            return Err(Error::InvalidSignature("PayFlex VerifyEnrollmentRequestId does not match the session"));
-        }
-        if cb.get("MerchantId").is_some_and(|m| !m.is_empty() && m != self.config.merchant_id) {
-            return Err(Error::InvalidSignature("PayFlex callback MerchantId does not match"));
-        }
-        if cb.get("SessionInfo").is_some_and(|s| !s.is_empty() && s != st.order_id) {
-            return Err(Error::InvalidSignature("PayFlex callback order id does not match the session"));
-        }
         let status = cb.get("Status").unwrap_or_default();
-        let proceed = status == "Y" || (status == "A" && self.config.allow_half_3d);
-        if let Some(a) = cb.get("PurchAmount").filter(|a| !a.is_empty() || proceed) {
-            if a.trim().parse::<u64>().ok() != Some(st.amount_minor) {
-                return Err(Error::InvalidSignature("PayFlex callback amount does not match the session"));
-            }
-        } else if proceed {
-            return Err(Error::InvalidSignature("PayFlex callback has no PurchAmount"));
-        }
-        if let Some(c) = cb.get("PurchCurrency").filter(|c| !c.is_empty() || proceed) {
-            if c != st.currency {
-                return Err(Error::InvalidSignature("PayFlex callback currency does not match the session"));
-            }
-        } else if proceed {
-            return Err(Error::InvalidSignature("PayFlex callback has no PurchCurrency"));
-        }
-        if installment_of(cb) != st.installment {
-            return Err(Error::InvalidSignature("PayFlex callback installment does not match the session"));
-        }
+        let proceed = self.proceeds(status);
+        self.bind_callback(cb, &st, proceed)?;
 
         let amount = Some(Amount::from_minor(st.amount_minor));
         let currency = Currency::from_code(&st.currency);
         let installment = Some(st.installment);
-        let callback_raw = || scrub(cb.fields.iter().map(|(k, v)| (k.as_str(), v.as_str())));
 
         if !proceed {
             let message = cb.get("ErrorMessage").map(Into::into).or_else(|| Some(status_message(status).into()));
+            let decline = Decline {
+                code: cb
+                    .get("ErrorCode")
+                    .filter(|c| !c.is_empty())
+                    .map(Into::into)
+                    .or_else(|| Some(format!("Status={status}"))),
+                message,
+            };
             return Ok(Payment {
-                order_id: st.order_id.clone(),
-                status: PaymentStatus::Declined,
                 amount,
                 currency,
                 installment,
-                provider_payment_id: None,
-                auth_code: None,
-                host_reference: None,
-                decline: Some(Decline {
-                    code: cb
-                        .get("ErrorCode")
-                        .filter(|c| !c.is_empty())
-                        .map(Into::into)
-                        .or_else(|| Some(format!("Status={status}"))),
-                    message,
-                }),
-                raw: callback_raw(),
+                ..Payment::declined(st.order_id.clone(), decline, kit::callback_raw(cb))
             });
         }
 
@@ -487,37 +435,12 @@ impl Gateway for Payflex {
             return Err(Error::InvalidSignature("PayFlex callback was already processed"));
         }
 
-        let mut fields = vec![
-            tag("TerminalNo", &self.config.terminal_no),
-            tag("TransactionType", "Sale"),
-            tag("TransactionId", &st.order_id),
-            tag("CurrencyAmount", &Amount::from_minor(st.amount_minor).to_decimal_string()),
-            tag("CurrencyCode", &st.currency),
-        ];
-        if !eci.is_empty() {
-            fields.push(tag("ECI", eci));
-        }
-        if !cavv.is_empty() {
-            fields.push(tag("CAVV", cavv));
-        }
-        fields.extend([
-            tag("MpiTransactionId", &st.enroll_id),
-            tag("OrderId", &st.order_id),
-            tag("ClientIp", &st.client_ip),
-            tag("TransactionDeviceSource", "0"),
-            tag("CardHoldersName", &st.holder),
-            tag("Cvv", &st.cvv),
-            tag("Pan", &st.pan),
-            tag("Expiry", &st.expiry),
-        ]);
-        if st.installment >= 2 {
-            fields.push(tag("NumberOfInstallments", &st.installment.to_string()));
-        }
+        let mut fields = self.sale_fields(&st, eci, cavv);
         let mut xml = self.vpos_xml(&fields);
         fields.zeroize();
         let result = self.post_prmstr(&self.config.vpos_url, &xml).await;
         xml.zeroize();
-        let r = result?;
+        let r = VposAnswer(result?);
 
         let approved = r.approved();
         Ok(Payment {
@@ -526,9 +449,9 @@ impl Gateway for Payflex {
             amount,
             currency,
             installment,
-            provider_payment_id: r.get("TransactionId"),
-            auth_code: r.get("AuthCode"),
-            host_reference: r.get("Rrn"),
+            provider_payment_id: r.reference(),
+            auth_code: r.0.get("AuthCode"),
+            host_reference: r.0.get("Rrn"),
             decline: (!approved).then(|| r.decline()),
             raw: r.raw(),
         })
@@ -595,23 +518,17 @@ impl Gateway for Payflex {
             auth_code: row("AuthCode"),
             host_reference: row("Rrn"),
             decline: (!ok).then(|| Decline { code: Some(result_code), message: row("ResponseMessage") }),
-            raw: r.raw(),
+            raw: VposAnswer(r).raw(),
         })
     }
 }
 
 impl Payflex {
+    /// A refund / cancel: one VPOS call, answered as an [`OperationResult`].
     async fn operation(&self, order_id: &str, fields: &[String]) -> Result<OperationResult> {
         let xml = self.vpos_xml(fields);
         let r = self.post_prmstr(&self.config.vpos_url, &xml).await?;
-        let ok = r.approved();
-        Ok(OperationResult {
-            success: ok,
-            order_id: order_id.to_string(),
-            reference: r.get("TransactionId"),
-            decline: (!ok).then(|| r.decline()),
-            raw: r.raw(),
-        })
+        Ok(VposAnswer(r).into_operation(order_id))
     }
 }
 
