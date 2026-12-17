@@ -572,7 +572,10 @@ async fn hosted_payment_needs_no_card() {
     body.as_object_mut().unwrap().remove("card");
     body["max_installment"] = json!(6);
     let page = pay_with(&app, body, "approved").await;
-    assert!(page.contains("hosted page"), "the provider's page takes the card");
+    assert!(
+        page.contains("Ödeme sayfası") && page.contains("Bu sayfada girilir"),
+        "the provider's page takes the card"
+    );
     assert_eq!(status_of(&app, "H1").await, "approved");
 }
 

@@ -192,7 +192,7 @@ mews/pos yalnızca davranış referansı ve test vektörü kaynağı olarak kull
 Bunun üzerine her sağlayıcı, imzaları **sağlayıcının yapacağı gibi yeniden hesaplayan** sahte HTTP sunucularına (wiremock) karşı çalıştırılır; sunucu testleri de REST API üzerinden uçtan uca ödeme yapar: tekrarlanan ve sahte dönüşler, çift iade, ön provizyon/kapama ve webhook imzaları dahil.
 
 ```
-cargo test --workspace --all-features     # 263 test; ağ ve hesap gerekmez
+cargo test --workspace --all-features     # 264 test; ağ ve hesap gerekmez
 ```
 
 ## Güvenlik

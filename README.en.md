@@ -143,7 +143,7 @@ mews/pos is used as a behaviour reference and a source of test vectors only; no 
 On top of that, [`tests/flows.rs`](crates/tahsilat/tests/flows.rs) runs every provider against mock HTTP servers that **recompute the signatures the way the provider would**, and [`tahsilat-server/tests/api.rs`](crates/tahsilat-server/tests/api.rs) drives full payments through the REST API: replayed callbacks, forged callbacks, double refunds and webhook signatures included.
 
 ```
-cargo test --workspace --all-features     # 263 tests, no network, no credentials
+cargo test --workspace --all-features     # 264 tests, no network, no credentials
 ```
 
 ## Security

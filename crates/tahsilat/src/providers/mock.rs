@@ -63,25 +63,26 @@ impl Mock {
         let buttons = if p.always_declined {
             format!(
                 "<p class=\"warn\">Bu kart test için her zaman reddedilir.</p>{}",
-                form("declined", "Devam et", "no")
+                form("declined", "Devam et", "secondary")
             )
         } else {
-            format!("{}{}", form(approve, "Onayla", "ok"), form("declined", "Reddet", "no"))
+            format!("{}{}", form(approve, "Onayla", "primary"), form("declined", "Reddet", "secondary"))
         };
         let title = match (p.card.is_some(), p.preauth) {
-            (false, _) => "Mock Bank · Ödeme sayfası",
-            (true, true) => "Mock Bank · 3D Secure (ön provizyon)",
-            (true, false) => "Mock Bank · 3D Secure",
+            (false, _) => "Ödeme sayfası",
+            (true, true) => "3D Secure doğrulama (ön provizyon)",
+            (true, false) => "3D Secure doğrulama",
         };
-        let card = p.card.clone().unwrap_or_else(|| "barındırılan sayfa / hosted page".into());
+        let card = p.card.clone().unwrap_or_else(|| "Bu sayfada girilir".into());
         format!(
             r#"<!DOCTYPE html><html lang="tr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Mock 3D Secure</title>
-<style>body{{font-family:system-ui,sans-serif;background:#f4f4f5;display:grid;place-items:center;min-height:100vh;margin:0}}.card{{background:#fff;border-radius:14px;padding:28px 32px;box-shadow:0 8px 30px #0001;max-width:360px;width:100%}}h1{{font-size:18px;margin:0 0 4px}}.muted{{color:#71717a;font-size:13px;margin:0 0 20px}}dl{{display:grid;grid-template-columns:auto 1fr;gap:6px 16px;font-size:14px;margin:0 0 24px}}dt{{color:#71717a}}dd{{margin:0;text-align:right;font-variant-numeric:tabular-nums}}form{{display:inline}}button{{border:0;border-radius:8px;padding:10px 18px;font-size:14px;cursor:pointer;margin-right:8px}}.ok{{background:#16a34a;color:#fff}}.no{{background:#e4e4e7}}.warn{{color:#b45309;font-size:13px}}</style></head>
-<body><div class="card"><h1>{title}</h1><p class="muted">tahsilat test ortamı: gerçek para çekilmez.</p>
-<dl><dt>Sipariş</dt><dd>{order}</dd><dt>Tutar</dt><dd>{amount} {currency}</dd><dt>Taksit</dt><dd>{inst}</dd><dt>Kart</dt><dd>{card}</dd></dl>{buttons}</div></body></html>"#,
+<style>*{{box-sizing:border-box}}body{{margin:0;font:15px/1.5 system-ui,sans-serif;color:#111;background:#fff}}header{{padding:14px 20px;border-bottom:1px solid #ddd;font-weight:600}}main{{max-width:400px;margin:40px auto;padding:0 20px}}h1{{font-size:18px;font-weight:600;margin:0 0 4px}}.note{{color:#666;font-size:13px;margin:0 0 20px}}table{{width:100%;border-collapse:collapse;margin-bottom:24px}}td{{padding:6px 0;border-bottom:1px solid #e5e5e5}}td:last-child{{text-align:right;font-variant-numeric:tabular-nums}}form{{display:inline}}button{{padding:8px 18px;margin-right:8px;border:1px solid #111;border-radius:4px;font:inherit;cursor:pointer}}.primary{{background:#111;color:#fff}}.secondary{{background:#fff;color:#111}}.warn{{font-size:14px}}</style></head>
+<body><header>Mock Bank</header><main><h1>{title}</h1><p class="note">Test bankası, gerçek para çekilmez.</p>
+<table><tr><td>Sipariş</td><td>{order}</td></tr><tr><td>Tutar</td><td>{shown}</td></tr><tr><td>Taksit</td><td>{inst}</td></tr><tr><td>Kart</td><td>{card}</td></tr></table>{buttons}</main></body></html>"#,
             order = html_escape(p.order_id),
             inst = p.installment,
             card = html_escape(&card),
+            shown = p.amount.to_display_string(p.currency),
         )
     }
 }

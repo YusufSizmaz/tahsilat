@@ -6,7 +6,7 @@ use axum::response::{Html, IntoResponse, Response};
 pub fn message_page(tr: &str, en: &str) -> String {
     format!(
         "<!DOCTYPE html><html lang=\"tr\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>tahsilat</title>\
-         <style>body{{font-family:system-ui,sans-serif;display:grid;place-items:center;min-height:100vh;margin:0;background:#f4f4f5;color:#18181b}}p{{margin:4px 0}}.en{{color:#71717a;font-size:14px}}</style></head>\
+         <style>body{{font:15px/1.5 system-ui,sans-serif;max-width:400px;margin:48px auto;padding:0 20px;color:#111;background:#fff}}p{{margin:4px 0}}.en{{color:#666;font-size:14px}}</style></head>\
          <body><div><p>{tr}</p><p class=\"en\">{en}</p></div></body></html>"
     )
 }

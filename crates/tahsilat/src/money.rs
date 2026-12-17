@@ -53,6 +53,16 @@ impl Amount {
         format!("{}.{:02}", self.0 / 100, self.0 % 100)
     }
 
+    /// As a Turkish shopper reads it, for pages people see: `149,90 TL`,
+    /// `12,00 USD`. Never use it in a provider message.
+    pub fn to_display_string(self, currency: Currency) -> String {
+        let unit = match currency {
+            Currency::Try => "TL",
+            other => other.code(),
+        };
+        format!("{},{:02} {unit}", self.0 / 100, self.0 % 100)
+    }
+
     /// The shortest form with at least one fraction digit, matching JavaScript's
     /// `parseFloat(x).toString()` plus a `.0` suffix: `19.9`, `1.0`, `19.99`.
     /// This is the format iyzico signs request bodies with.
@@ -216,6 +226,12 @@ mod tests {
         assert_eq!(Amount::parse_rounded("33.335").unwrap().minor(), 3334);
         assert_eq!(Amount::parse_rounded("100").unwrap().minor(), 10000);
         assert_eq!(Amount::parse_rounded("1.2").unwrap().minor(), 120);
+    }
+
+    #[test]
+    fn display_string_is_turkish() {
+        assert_eq!(Amount::from_minor(14990).to_display_string(Currency::Try), "149,90 TL");
+        assert_eq!(Amount::from_minor(1200).to_display_string(Currency::Usd), "12,00 USD");
     }
 
     #[test]
