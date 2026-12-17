@@ -134,7 +134,46 @@ Diğer işlemler: `GET /v1/payments/SIP-1001`, `GET /v1/payments?status=approved
 
 ## Mimari
 
-ARCHITECTURE_PLACEHOLDER
+İki crate, tek yönlü bağımlılık. Kütüphane hiçbir sunucu kavramını bilmez; sunucu ise "temiz mimari" katmanlarına ayrılmıştır. İç katmanlar dış katmanları **hiç** import etmez ve bu kural `tests/architecture.rs` ile testte denetlenir.
+
+```mermaid
+flowchart LR
+    subgraph server["tahsilat-server"]
+        http["http<br/>router, DTO, hata eşleme"] --> app["application<br/>kullanım senaryoları + port trait'leri"]
+        infra["infrastructure<br/>SQLite, oturum kasası, kilitler, webhook"] --> app
+        app --> domain["domain<br/>ödeme kaydı, durum geçişleri"]
+        root["app.rs<br/>composition root"] --> http & infra
+    end
+    app --> lib
+    subgraph lib["tahsilat (kütüphane)"]
+        gw["Gateway trait + types"] --- prov["providers/*<br/>her biri bir feature"]
+        prov --> kit["providers/kit<br/>ortak banka yardımcıları"]
+    end
+```
+
+| Katman | Sorumluluk | Bilmediği |
+|---|---|---|
+| `domain` | `PaymentRecord`, geçiş kuralları (ön provizyon, geç gelen başarılı bildirim, iade tavanı), hangi geçişin hangi webhook'u ürettiği | axum, SQLite, tokio, HTTP |
+| `application` | Oluşturma, 3D dönüşü, sunucu bildirimi, iade, iptal, kapama, yenileme, mutabakat. Sipariş kilidi ve dönüşün siparişe bağlanması tek yerde | Somut depo, HTTP |
+| `infrastructure` | `PaymentStore`, `SessionVault`, `OrderLocks` port'larının SQLite ve bellek içi uygulamaları; webhook gönderici | HTTP |
+| `http` | İnce handler'lar, istek/yanıt DTO'ları, `AppError` → JSON hata kodu | Kalıcılık ayrıntıları |
+| `config` | TOML + ortam değişkeni → `Arc<dyn Gateway>` | — |
+
+Kütüphane tarafında her sağlayıcı yalnızca kendine özgü olanı tutar: mesaj formatı, hash tarifi, durum kodları. mdStatus politikası, kart alanı süzme, banka yanıtı ayrıştırma, HTTP gönderimi ve `Payment`/`OperationResult` kurulumu `providers/kit.rs` içinde bir kez yazılmıştır. Gizli anahtarlar `Secret` tipindedir: loglanmaz, bellekten silinir.
+
+```
+crates/tahsilat/src
+├── gateway.rs, money.rs, crypto.rs, secret.rs, error.rs
+├── types/          card · customer · request · session · payment
+└── providers/      kit · xml · iyzico/ · paytr · nestpay/ · garanti/ · payfor · interpos · posnet/ · payflex/ · mock
+crates/tahsilat-server/src
+├── domain/         payment
+├── application/    ports · service · payments · operations · callbacks · reconcile · error
+├── infrastructure/ sqlite · vault · locks · webhook
+├── http/           router · auth · extract · dto · error · payments · callbacks · providers · pages · demo
+├── config/         mod · providers
+└── app.rs          composition root
+```
 
 ## Doğruluk: beklenen değerler nereden geliyor?
 
@@ -153,7 +192,7 @@ mews/pos yalnızca davranış referansı ve test vektörü kaynağı olarak kull
 Bunun üzerine her sağlayıcı, imzaları **sağlayıcının yapacağı gibi yeniden hesaplayan** sahte HTTP sunucularına (wiremock) karşı çalıştırılır; sunucu testleri de REST API üzerinden uçtan uca ödeme yapar: tekrarlanan ve sahte dönüşler, çift iade, ön provizyon/kapama ve webhook imzaları dahil.
 
 ```
-cargo test --workspace --all-features     # TESTCOUNT test; ağ ve hesap gerekmez
+cargo test --workspace --all-features     # 263 test; ağ ve hesap gerekmez
 ```
 
 ## Güvenlik

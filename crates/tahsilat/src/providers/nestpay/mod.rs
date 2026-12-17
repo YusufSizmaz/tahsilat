@@ -11,7 +11,7 @@
 //! - [`StoreType::ThreeDPay`] (`3d_pay`): the bank captures the money itself;
 //!   the verified callback is the final answer.
 //!
-//! The ver3 hash is in [`hash`]; [`ver3_hash`] and [`ver3_plaintext`] are
+//! The ver3 hash is in the `hash` submodule; [`ver3_hash`] and [`ver3_plaintext`] are
 //! re-exported for debugging "Guvenlik Kodu hatali" errors.
 
 mod hash;

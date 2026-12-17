@@ -143,7 +143,7 @@ mews/pos is used as a behaviour reference and a source of test vectors only; no 
 On top of that, [`tests/flows.rs`](crates/tahsilat/tests/flows.rs) runs every provider against mock HTTP servers that **recompute the signatures the way the provider would**, and [`tahsilat-server/tests/api.rs`](crates/tahsilat-server/tests/api.rs) drives full payments through the REST API: replayed callbacks, forged callbacks, double refunds and webhook signatures included.
 
 ```
-cargo test --workspace --all-features     # 239 tests, no network, no credentials
+cargo test --workspace --all-features     # 263 tests, no network, no credentials
 ```
 
 ## Security
@@ -159,14 +159,47 @@ cargo test --workspace --all-features     # 239 tests, no network, no credential
 
 Found a vulnerability? See [SECURITY.md](SECURITY.md).
 
-## Project layout
+## Architecture
+
+Two crates, one-way dependencies. The library knows nothing about the server; the server is split into clean-architecture layers. Inner layers **never** import outer ones, and `tests/architecture.rs` enforces it.
+
+```mermaid
+flowchart LR
+    subgraph server["tahsilat-server"]
+        http["http<br/>router, DTOs, error mapping"] --> app["application<br/>use cases + port traits"]
+        infra["infrastructure<br/>SQLite, session vault, locks, webhooks"] --> app
+        app --> domain["domain<br/>payment record, transitions"]
+        root["app.rs<br/>composition root"] --> http & infra
+    end
+    app --> lib
+    subgraph lib["tahsilat (library)"]
+        gw["Gateway trait + types"] --- prov["providers/*<br/>one feature each"]
+        prov --> kit["providers/kit<br/>shared bank helpers"]
+    end
+```
+
+| Layer | Owns | Never sees |
+|---|---|---|
+| `domain` | `PaymentRecord`, transition rules (pre-auth, late signed success, refund ceiling), which transition emits which webhook | axum, SQLite, tokio, HTTP |
+| `application` | Create, 3DS return, server notification, refund, cancel, capture, refresh, reconcile. Per-order locking and callback-to-order binding live in one place | Concrete storage, HTTP |
+| `infrastructure` | `PaymentStore`, `SessionVault`, `OrderLocks` ports implemented on SQLite and in memory; webhook dispatcher | HTTP |
+| `http` | Thin handlers, request/response DTOs, `AppError` → JSON error code | Persistence details |
+| `config` | TOML + env vars → `Arc<dyn Gateway>` | — |
+
+In the library each provider holds only what is its own: message format, hash recipe, status codes. mdStatus policy, card-field filtering, bank answer parsing, HTTP plumbing and `Payment`/`OperationResult` building are written once in `providers/kit.rs`. Credentials are `Secret`: never logged, wiped on drop.
 
 ```
-crates/tahsilat          library: Gateway trait, money, providers (feature-gated: iyzico, paytr, nestpay,
-                         garanti, payfor, interpos, posnet, payflex, mock)
-crates/tahsilat-server   REST server, SQLite store, webhook outbox, demo shop
-docs/                    API reference, webhook verification, design notes
-examples/                example server config
+crates/tahsilat/src
+├── gateway.rs, money.rs, crypto.rs, secret.rs, error.rs
+├── types/          card · customer · request · session · payment
+└── providers/      kit · xml · iyzico/ · paytr · nestpay/ · garanti/ · payfor · interpos · posnet/ · payflex/ · mock
+crates/tahsilat-server/src
+├── domain/         payment
+├── application/    ports · service · payments · operations · callbacks · reconcile · error
+├── infrastructure/ sqlite · vault · locks · webhook
+├── http/           router · auth · extract · dto · error · payments · callbacks · providers · pages · demo
+├── config/         mod · providers
+└── app.rs          composition root
 ```
 
 ## Roadmap

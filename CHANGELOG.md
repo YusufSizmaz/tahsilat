@@ -12,4 +12,5 @@ First public version.
 - SQLite persistence for payments and a transactional webhook outbox; event history and resend endpoints; payment listing with cursor paging; automatic re-check of payments stuck in `pending`.
 - Operations: JSON errors everywhere, request ids, 60 s provider timeout, 64 KB body limit, `/readyz`, `--healthcheck` for Docker, JSON logs, `--check` for configs, `metadata` on payments.
 - Hardened after an independent review: callbacks are bound to their order before capture, one provider operation per order at a time, status refreshes only move `pending` forward, unopened 3D Secure pages expire and are zeroized.
+- Clean architecture in the server (domain, application, infrastructure, http), enforced by `tests/architecture.rs`; a shared provider kit so each provider holds only its own formats and hashes; credentials as `Secret`. Turkish README first, English in `README.en.md`.
 - Known-answer tests against PayTR, NestPay (mews/pos, Payten guide), iyzico, Garanti, PayFor, InterPos and PosNet reference material.

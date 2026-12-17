@@ -56,6 +56,18 @@ What the providers send back is parsed with `parse_rounded`, which accepts `,` a
 - **PayFlex:** no hash at all; the enrollment request id from the start step is the binding.
 - **NestPay ver3:** the hash covers every posted field except `hash`, `encoding` and `nationalidno`. Fields are sorted like PHP's `ksort(SORT_NATURAL | SORT_FLAG_CASE)`. That sort folds case with `toupper`, so `_` sorts *after* letters: a lowercase comparison gives the wrong order. `\` and `|` are escaped in every value, including the store key. `php_strnatcasecmp` is a port of php-src's `strnatcmp_ex`.
 
+## Architecture
+
+The server follows the dependency rule of clean architecture: `domain` ← `application` ← {`infrastructure`, `http`}, wired together only in `app.rs`. `tests/architecture.rs` fails the build if an inner layer names an outer one (or axum, rusqlite, tower, reqwest).
+
+- **domain/payment.rs**: the record and its rules as plain functions: which transitions are allowed, when a late signed success may replace a decline, the refund ceiling (from `captured_amount`), which webhook event a transition emits, where the shopper lands. No I/O, unit-tested on its own.
+- **application/**: one function per use case (create, 3DS return, server notification, refund, cancel, capture, refresh, reconcile). `Payments::with_order` is the single place that loads a record, takes the per-order lock, re-reads it under the lock and runs the provider call detached from the HTTP request, so a client disconnect can't cancel a capture half-way. `finish` is the single place a provider result is stored. The use cases talk to storage only through the `PaymentStore`, `SessionVault` and `OrderLocks` traits in `ports.rs`.
+- **infrastructure/**: SQLite implementation of `PaymentStore` (record + outbox in one transaction), the in-memory zeroizing session vault, the lock table and the webhook dispatcher.
+- **http/**: thin handlers that decode a DTO, call a use case and map `AppError` to the JSON error format. Authentication is one route layer.
+- **config/**: TOML and environment variables to `Arc<dyn Gateway>`; providers are built through their constructors only.
+
+In the library, `providers/kit.rs` holds everything the bank gateways share (mdStatus policy, card-field filtering, flat answer fields and the `BankAnswer` trait, HTTP helpers, `Payment` builders), so each provider module contains only its message formats, hash recipes and status codes. Larger providers are folders whose `hash.rs`/`wire.rs`/`bodies.rs` files hold the byte-exact parts that the known-answer vectors pin down.
+
 ## Server state machine
 
 ```
@@ -87,4 +99,5 @@ A background task re-checks payments left `pending` for 20 minutes (lost callbac
 2. Put known-answer vectors from **their** material in `tests/vectors.rs`.
 3. Implement `Gateway`, behind a feature flag. Mark anything you could not confirm from the provider's material with `// UNVERIFIED:`.
 4. Add a `tests/flows.rs` case with a wiremock server that checks signatures the way the provider would.
-5. Add it to the README table and to `config.rs`.
+5. Add it to the README tables (`README.md`, `README.en.md`) and to `crates/tahsilat-server/src/config/providers.rs`.
+6. Reuse `providers/kit.rs` for anything that is not specific to the provider; if two providers need the same new helper, it belongs there.

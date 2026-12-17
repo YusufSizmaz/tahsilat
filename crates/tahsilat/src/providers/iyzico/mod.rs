@@ -4,10 +4,10 @@
 //! as implemented in the official `iyzipay-node` SDK. Response signatures are
 //! verified wherever iyzico documents them.
 //!
-//! - [`auth`]: the request header and the response / callback signatures
-//! - [`bodies`]: the signed request bodies (field order is part of the signature)
-//! - [`checkout_form`]: the hosted Checkout Form flow
-//! - [`response`]: reading iyzico's JSON answers
+//! - `auth`: the request header and the response / callback signatures
+//! - `bodies`: the signed request bodies (field order is part of the signature)
+//! - `checkout_form`: the hosted Checkout Form flow
+//! - `response`: reading iyzico's JSON answers
 
 mod auth;
 mod bodies;

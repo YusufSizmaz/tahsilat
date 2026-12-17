@@ -24,7 +24,7 @@ Read [docs/design.md](docs/design.md) first. A provider PR needs:
 3. Flow tests with a wiremock server that verifies signatures the way the provider does, including a
    forged callback that must never reach the provider. Point every URL at the mock server: tests never
    talk to a real provider.
-4. Config support in `crates/tahsilat-server/src/config.rs` and a row in both READMEs.
+4. Config support in `crates/tahsilat-server/src/config/providers.rs` and a row in both READMEs.
 
 Never commit real credentials. Public test credentials published by the provider are fine.
 
